@@ -132,6 +132,9 @@ export class MemorySessionData implements HostSessionData {
   }
 
   close(): Promise<void> {
+    // Deterministically release ephemeral in-memory events on dispose.
+    this.events.length = 0;
+    this.snapshot = undefined;
     return Promise.resolve();
   }
 

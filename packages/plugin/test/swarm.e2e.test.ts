@@ -53,6 +53,7 @@ class MockBshHost {
   readonly createdPersisted: HostCreateAgentOptions[] = [];
   readonly restrictions: Array<{ readonly sessionId: string; readonly allow?: readonly string[] }> = [];
   readonly appendedEvents = new Map<string, Array<{ readonly type: string; readonly data: Record<string, unknown> }>>();
+  readonly emittedEvents: Array<{ readonly event: string; readonly args: readonly unknown[] }> = [];
   readonly receivedSources: string[] = [];
   readonly toolConcurrency = { activeGrep: 0, peakGrep: 0 };
   readonly hostTools = ["read", "read_image", "grep", "glob", "edit", "write", "apply_patch", "bash", "subagent", "workflow"];
@@ -388,6 +389,9 @@ class MockBshHost {
       effect() {
         return () => {};
       },
+      emit(event: string, ...args: unknown[]) {
+        host.emittedEvents.push({ event, args });
+      },
       on() {
         return () => {};
       },
@@ -444,6 +448,7 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
       text: string;
       usage: { totalTokens: number };
       ephemeral: boolean;
+      profile: string;
     };
     expect(run.status).toBe("completed");
     expect(run.text).toBe("answer:hello");
@@ -462,6 +467,20 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
     const events = mockHost.appendedEvents.get(`swarm-${run.runId}`) ?? [];
     expect(events.some((e) => e.type === "approval/policy" && e.data.policy === "never")).toBe(true);
     expect(events.some((e) => e.type === "sandbox/mode" && e.data.mode === "read-only")).toBe(true);
+
+    // Hidden swarm sessions are muted for the desktop shell (no completion banner / unread badge).
+    const mutes = mockHost.emittedEvents.filter((e) => e.event === "dsp/mute-session");
+    expect(mutes.length).toBe(1);
+    expect(mutes[0]?.args[0]).toEqual({ sessionId: `swarm-${run.runId}`, muted: true });
+
+    // Plugin-namespaced metadata event carries durable identity distinct from official `side` chats.
+    const meta = events.find((e) => e.type === "plugin:dsh-swarm/meta");
+    expect(meta?.data.runId).toBe(run.runId);
+    expect(meta?.data.profile).toBe(run.profile);
+    expect(meta?.data.ephemeral).toBe(true);
+    expect(typeof meta?.data.createdAt).toBe("number");
+    expect("batchId" in (meta?.data ?? {})).toBe(false);
+    expect("label" in (meta?.data ?? {})).toBe(false);
   });
 
   test("defaults to persisted runs with origin side while visible runs opt out", async () => {
@@ -469,6 +488,7 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
 
     // Default is persisted (ephemeral: false) and hidden from desktop list/search via origin 'side'.
     const hidden = (await client.call_method("run", [{ prompt: "hidden-default" }])) as {
+      runId: string;
       status: string;
       text: string;
       ephemeral: boolean;
@@ -479,6 +499,7 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
 
     // Explicit visible: true omits origin so the session surfaces in the desktop sidebar.
     const visible = (await client.call_method("run", [{ prompt: "shown", visible: true }])) as {
+      runId: string;
       status: string;
       text: string;
     };
@@ -489,6 +510,22 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
     expect(mockHost.createdPersisted.length).toBe(2);
     expect(mockHost.createdPersisted[0]?.meta?.origin).toBe("side");
     expect(mockHost.createdPersisted[1]?.meta?.origin).toBeUndefined();
+
+    // Default (hidden) runs mute the desktop session shell; visible runs are never muted.
+    const mutes = mockHost.emittedEvents.filter((e) => e.event === "dsp/mute-session");
+    expect(mutes.map((e) => (e.args[0] as { sessionId: string }).sessionId)).toEqual([`swarm-${hidden.runId}`]);
+    expect(mutes[0]?.args[0]).toEqual({ sessionId: `swarm-${hidden.runId}`, muted: true });
+
+    // Both hidden and visible runs still append plugin-namespaced metadata for durable identity.
+    for (const run of [hidden, visible]) {
+      const meta = (mockHost.appendedEvents.get(`swarm-${run.runId}`) ?? []).find(
+        (e) => e.type === "plugin:dsh-swarm/meta",
+      );
+      expect(meta?.data.runId).toBe(run.runId);
+      expect(meta?.data.ephemeral).toBe(false);
+      expect(typeof meta?.data.profile).toBe("string");
+      expect(typeof meta?.data.createdAt).toBe("number");
+    }
   });
 
   test("supports structured_output validation, retry, and capture", async () => {
@@ -703,5 +740,37 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
       MAX_STEPS_LIMIT,
     );
     expect(() => create_run_input.parse({ prompt: "too-high", maxSteps: MAX_STEPS_LIMIT + 1 })).toThrow();
+  });
+});
+
+describe("MemorySessionData", () => {
+  test("close() deterministically releases stored in-memory events", async () => {
+    const stubService = {
+      getState: () => undefined,
+      getStates: () => ({ asOfSeq: -1, states: {}, meta: {} }),
+    };
+    const data = new MemorySessionData("swarm-close-test", stubService as never, { origin: "side" });
+    const now = Date.now();
+    const events: HostSessionEvent[] = [
+      { type: "approval/policy", seq: 1, time: now, data: { policy: "never", source: "delegation" } },
+      { type: "sandbox/mode", seq: 2, time: now, data: { mode: "read-only", source: "delegation" } },
+      {
+        type: "plugin:dsh-swarm/meta",
+        seq: 3,
+        time: now,
+        data: { runId: "run_unit", profile: "none", ephemeral: true, createdAt: now },
+      },
+    ];
+    data.append(events);
+    expect(data.seq).toBe(3);
+    expect(data.isEmpty).toBe(false);
+    expect(data.snapshotEvents().length).toBe(3);
+
+    await data.close();
+
+    expect(data.seq).toBe(0);
+    expect(data.isEmpty).toBe(true);
+    expect(data.snapshotEvents()).toEqual([]);
+    expect(data.eventAt(0)).toBeUndefined();
   });
 });

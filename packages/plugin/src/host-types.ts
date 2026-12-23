@@ -253,6 +253,7 @@ export interface HostContext {
   readonly webServer?: HostWebServer;
   get<T = unknown>(name: string): T | undefined;
   effect(callback: () => void | (() => void | Promise<void>), label?: string): () => void;
+  emit?(event: string, ...args: unknown[]): void;
   inject?(deps: readonly string[], callback: (ctx: HostContext) => void | (() => void | Promise<void>)): () => void;
   on(event: string, listener: (...args: any[]) => any, options?: unknown): () => void;
 }

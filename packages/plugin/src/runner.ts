@@ -57,6 +57,8 @@ const PROFILE_ALLOWED_TOOLS: Record<ToolProfile, readonly string[]> = {
 };
 
 const SWARM_NATIVE_PRESET_ID = "swarm-native";
+const DSP_MUTE_SESSION_EVENT = "dsp/mute-session";
+const SWARM_META_EVENT = "plugin:dsh-swarm/meta";
 const DEFAULT_PURE_SYSTEM_PROMPT = "You are a concise, accurate assistant. Follow the user's instructions directly.";
 const DEFAULT_TOOL_SYSTEM_PROMPT =
   "You are a focused worker agent. Use the available tools efficiently to complete the task and report concise, evidence-based results.";
@@ -805,6 +807,10 @@ export class SwarmManager {
     this.emit_event(run, "run_started");
 
     try {
+      // Hidden swarm sessions must not surface desktop completion banners / unread badges.
+      if (!run.input.visible) {
+        this.ctx.emit?.(DSP_MUTE_SESSION_EVENT, { sessionId: run.sessionId, muted: true });
+      }
       const handle = await this.create_agent_for_run(run);
       if (run.controller.signal.aborted || run.disposed) {
         await handle.dispose().catch(() => {});
@@ -925,6 +931,14 @@ export class SwarmManager {
     const sandboxMode = run.input.profile === "workspace" ? "workspace-write" : "read-only";
     agent.session.append("approval/policy", { policy: "never", source: "delegation" });
     agent.session.append("sandbox/mode", { mode: sandboxMode, source: "delegation" });
+    agent.session.append(SWARM_META_EVENT, {
+      runId: run.runId,
+      ...(run.batchId !== null ? { batchId: run.batchId } : {}),
+      ...(run.input.label !== undefined ? { label: run.input.label } : {}),
+      profile: run.input.profile,
+      ephemeral: run.input.ephemeral,
+      createdAt: run.createdAt,
+    });
 
     // 2. Mount the lean native preset when tools are requested on preset-routed hosts (e.g. BSH Web).
     const desired = run.input.allowTools ?? PROFILE_ALLOWED_TOOLS[run.input.profile];
