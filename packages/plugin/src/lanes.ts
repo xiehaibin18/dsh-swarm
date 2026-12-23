@@ -51,12 +51,29 @@ export interface LaneLease {
 
 class SemaphoreLane {
   private active = 0;
+  private _limit: number;
   private readonly queue: Waiter[] = [];
 
   constructor(
     private readonly name: LaneName,
-    readonly limit: number,
-  ) {}
+    limit: number,
+  ) {
+    this._limit = limit;
+  }
+
+  get limit(): number {
+    return this._limit;
+  }
+
+  set_limit(next: number): void {
+    const clamped = Math.max(1, Math.floor(next));
+    if (clamped <= this._limit) {
+      this._limit = clamped;
+      return;
+    }
+    this._limit = clamped;
+    this.dispatch_next();
+  }
 
   stats(): LaneStats {
     return {
@@ -178,5 +195,13 @@ export class LaneScheduler {
       search: this.lanes.search.stats(),
       "exec-heavy": this.lanes["exec-heavy"].stats(),
     };
+  }
+
+  update_limits(partial: Partial<LaneLimits>): Record<LaneName, LaneStats> {
+    for (const lane of Object.keys(this.lanes) as LaneName[]) {
+      const next = partial[lane];
+      if (typeof next === "number") this.lanes[lane].set_limit(next);
+    }
+    return this.stats();
   }
 }

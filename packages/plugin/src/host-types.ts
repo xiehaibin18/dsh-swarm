@@ -1,3 +1,5 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+
 export interface HostSessionHeader {
   readonly version: 4;
   readonly id: string;
@@ -227,12 +229,30 @@ export interface HostLogger {
   error(message: string, ...args: unknown[]): void;
 }
 
+export interface HostPeer {
+  readonly id?: string;
+  readonly principal?: { readonly kind?: string };
+}
+
+export interface HostWebServerRoute {
+  readonly kind: "exact" | "prefix";
+  readonly path: string;
+  readonly auth: "required" | "anonymous" | "deny";
+  readonly handler: (req: IncomingMessage, res: ServerResponse, peer?: HostPeer) => void | Promise<void>;
+}
+
+export interface HostWebServer {
+  register(route: HostWebServerRoute): () => void;
+}
+
 export interface HostContext {
   readonly agents: HostAgentRegistry;
   readonly llm: HostLlmService;
   readonly sessionData?: HostSessionDataService;
   readonly logger?: HostLogger;
+  readonly webServer?: HostWebServer;
   get<T = unknown>(name: string): T | undefined;
   effect(callback: () => void | (() => void | Promise<void>), label?: string): () => void;
+  inject?(deps: readonly string[], callback: (ctx: HostContext) => void | (() => void | Promise<void>)): () => void;
   on(event: string, listener: (...args: any[]) => any, options?: unknown): () => void;
 }

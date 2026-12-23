@@ -6,10 +6,16 @@
   "description": "Lightweight swarm orchestration bridge plugin for BeepSeek Harness / DeepSeek Harness.",
   "main": "./lib/index.js",
   "exports": {
-    ".": "./lib/index.js"
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
   },
   "files": [
     "lib/index.js",
+    "lib/client.js",
+    "locale/*.json",
+    "icon.svg",
     "cordis.patch.yml"
   ],
   "scripts": {
@@ -18,6 +24,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
     }
   },
   "dependencies": {

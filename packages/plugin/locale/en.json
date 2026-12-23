@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Swarm Observatory",
+    "description": "Observe and steer the live agent swarm: resource lane throttling, batch and standalone run progress, one-click cancel/dispose, and a copyable local MCP setup snippet."
+  }
+}

@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_SOCKET_RELATIVE_PATH } from "@herbin/dsh-swarm-protocol";
+import { register_admin_routes } from "./admin-routes.ts";
 import type { HostContext } from "./host-types.ts";
 import type { LaneLimits } from "./lanes.ts";
 import { SwarmManager } from "./runner.ts";
@@ -31,11 +32,18 @@ export function apply(ctx: HostContext, config: SwarmPluginConfig = {}): void {
 
   ctx.effect(() => {
     const serverHandle = start_swarm_uds_server(socketPath, manager);
+    manager.set_listening(true);
     ctx.logger?.info(`dsh-swarm listening on unix://${socketPath}`);
 
     return async () => {
       serverHandle.close();
+      manager.set_listening(false);
       await manager.shutdown();
     };
   }, "dsh-swarm: uds server");
+
+  ctx.inject?.(["webServer"], (webCtx) => {
+    if (!webCtx.webServer) return;
+    webCtx.effect(() => register_admin_routes(webCtx.webServer!, manager), "dsh-swarm: admin routes");
+  });
 }

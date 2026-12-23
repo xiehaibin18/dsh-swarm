@@ -4,6 +4,7 @@ import {
   type BatchSnapshot,
   type HealthResponse,
   type LaneName,
+  type LaneStats,
   type ParsedCreateBatchInput,
   type ParsedCreateRunInput,
   type ParsedWaitInput,
@@ -210,6 +211,8 @@ interface ManagedRun {
   ttlTimer: ReturnType<typeof setTimeout> | undefined;
   activeTurn: Promise<void> | undefined;
   disposal: Promise<void> | undefined;
+  lastTool: string | null;
+  lastToolLane: LaneName | null;
 }
 
 interface ManagedBatch {
@@ -232,6 +235,41 @@ interface EventWaiter {
   cleanup: () => void;
 }
 
+export interface ObservatoryRun extends RunSnapshot {
+  lastTool: string | null;
+  lastToolLane: LaneName | null;
+}
+
+export interface ObservatorySnapshot {
+  readonly listening: boolean;
+  readonly socketPath: string;
+  readonly pid: number;
+  readonly rssBytes: number;
+  readonly activeRuns: number;
+  readonly trackedRuns: number;
+  readonly trackedBatches: number;
+  readonly lanes: Record<LaneName, LaneStats>;
+  readonly totals: {
+    readonly inputTokens: number;
+    readonly outputTokens: number;
+    readonly totalTokens: number;
+  };
+  readonly batches: ReadonlyArray<{
+    readonly batchId: string;
+    readonly label: string | null;
+    readonly concurrency: number;
+    readonly total: number;
+    readonly queued: number;
+    readonly running: number;
+    readonly completed: number;
+    readonly failed: number;
+    readonly cancelled: number;
+    readonly done: boolean;
+    readonly runs: ObservatoryRun[];
+  }>;
+  readonly standaloneRuns: ObservatoryRun[];
+}
+
 export interface SwarmManagerOptions {
   readonly socketPath: string;
   readonly laneLimits?: Partial<LaneLimits>;
@@ -249,6 +287,7 @@ export class SwarmManager {
   private readonly waiters = new Set<EventWaiter>();
   private eventSeq = 0;
   private closed = false;
+  private listening = false;
 
   constructor(
     private readonly ctx: HostContext,
@@ -257,6 +296,14 @@ export class SwarmManager {
     this.socketPath = options.socketPath;
     this.ephemeralTtlMs = options.ephemeralTtlMs ?? DEFAULT_EPHEMERAL_TTL_MS;
     this.lanes = new LaneScheduler(options.laneLimits, options.queueTimeoutMs);
+  }
+
+  set_listening(value: boolean): void {
+    this.listening = value;
+  }
+
+  update_lane_limits(partial: Partial<LaneLimits>): Record<LaneName, LaneStats> {
+    return this.lanes.update_limits(partial);
   }
 
   get_health(): HealthResponse {
@@ -475,6 +522,103 @@ export class SwarmManager {
     return { disposedRunIds };
   }
 
+  async cancel_all(reason = "Cancelled all active runs by operator."): Promise<{
+    readonly cancelledRunIds: string[];
+  }> {
+    const cancelledRunIds: string[] = [];
+    for (const run of this.runs.values()) {
+      if (is_terminal(run.status)) continue;
+      cancelledRunIds.push(run.runId);
+      this.cancel_single_run(run, reason);
+    }
+    return { cancelledRunIds };
+  }
+
+  async dispose_all(): Promise<{ readonly disposedRunIds: string[] }> {
+    const disposedRunIds: string[] = [];
+    await Promise.allSettled(
+      [...this.runs.values()].map(async (run) => {
+        disposedRunIds.push(run.runId);
+        await this.dispose_single_run(run);
+      }),
+    );
+    return { disposedRunIds };
+  }
+
+  get_observatory_snapshot(): ObservatorySnapshot {
+    const allRuns = [...this.runs.values()];
+
+    let activeRuns = 0;
+    const totals = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    for (const run of allRuns) {
+      if (run.status === "queued" || run.status === "running") activeRuns += 1;
+      if (run.usage) {
+        totals.inputTokens += run.usage.inputTokens ?? 0;
+        totals.outputTokens += run.usage.outputTokens ?? 0;
+        totals.totalTokens += run.usage.totalTokens ?? 0;
+      }
+    }
+
+    // Batches newest-first, using the newest run in each batch as its recency key.
+    const orderedBatches = [...this.batches.values()]
+      .map((batch, index) => ({ batch, index, recency: this.batch_recency(batch) }))
+      .sort((a, b) => (b.recency - a.recency) || (b.index - a.index))
+      .map((entry) => entry.batch);
+
+    const batches = orderedBatches.map((batch) => {
+      const runs = batch.runIds
+        .map((id) => this.runs.get(id))
+        .filter((run): run is ManagedRun => Boolean(run));
+
+      let queued = 0;
+      let running = 0;
+      let completed = 0;
+      let failed = 0;
+      let cancelled = 0;
+      for (const run of runs) {
+        if (run.status === "queued") queued += 1;
+        else if (run.status === "running") running += 1;
+        else if (run.status === "completed") completed += 1;
+        else if (run.status === "failed") failed += 1;
+        else if (run.status === "cancelled") cancelled += 1;
+      }
+
+      return {
+        batchId: batch.batchId,
+        label: batch.label,
+        concurrency: batch.concurrency,
+        total: runs.length,
+        queued,
+        running,
+        completed,
+        failed,
+        cancelled,
+        done: queued === 0 && running === 0,
+        runs: runs.map((run) => this.snapshot_observatory_run(run)),
+      };
+    });
+
+    const standaloneRuns = allRuns
+      .map((run, index) => ({ run, index }))
+      .filter((entry) => entry.run.batchId === null)
+      .sort((a, b) => (b.run.createdAt - a.run.createdAt) || (b.index - a.index))
+      .map((entry) => this.snapshot_observatory_run(entry.run));
+
+    return {
+      listening: this.listening,
+      socketPath: this.socketPath,
+      pid: process.pid,
+      rssBytes: process.memoryUsage.rss(),
+      activeRuns,
+      trackedRuns: this.runs.size,
+      trackedBatches: this.batches.size,
+      lanes: this.lanes.stats(),
+      totals,
+      batches,
+      standaloneRuns,
+    };
+  }
+
   async wait(input: ParsedWaitInput, signal?: AbortSignal): Promise<WaitResponse> {
     const targetRuns = this.resolve_wait_targets(input.ids, input.batchId);
     const targetIds = new Set(targetRuns.map((run) => run.runId));
@@ -572,6 +716,8 @@ export class SwarmManager {
       ttlTimer: undefined,
       activeTurn: undefined,
       disposal: undefined,
+      lastTool: null,
+      lastToolLane: null,
     };
   }
 
@@ -779,6 +925,8 @@ export class SwarmManager {
       "tools/execute",
       async (exec: HostToolDispatchExecution, next: () => Promise<HostToolExecutionResult>) => {
         const lane = classify_tool_lane(exec.name);
+        run.lastTool = exec.name;
+        run.lastToolLane = lane;
         if (lane === null) return next();
 
         const startedAt = performance.now();
@@ -1192,6 +1340,23 @@ export class SwarmManager {
       error: run.error,
       disposed: run.disposed,
     };
+  }
+
+  private snapshot_observatory_run(run: ManagedRun): ObservatoryRun {
+    return {
+      ...this.snapshot_run(run),
+      lastTool: run.lastTool,
+      lastToolLane: run.lastToolLane,
+    };
+  }
+
+  private batch_recency(batch: ManagedBatch): number {
+    let newest = 0;
+    for (const runId of batch.runIds) {
+      const run = this.runs.get(runId);
+      if (run && run.createdAt > newest) newest = run.createdAt;
+    }
+    return newest;
   }
 
   private snapshot_batch(batch: ManagedBatch): BatchSnapshot {

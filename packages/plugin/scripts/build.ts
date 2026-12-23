@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -22,3 +22,12 @@ if (!buildResult.success) {
 }
 
 console.log("Built dsh-swarm-plugin -> lib/index.js");
+
+const clientSrc = resolve(root, "src/client/client.js");
+if (existsSync(clientSrc)) {
+  const clientOut = resolve(outDir, "client.js");
+  copyFileSync(clientSrc, clientOut);
+  console.log("Copied web client bundle: src/client/client.js -> lib/client.js");
+} else {
+  console.log("Skipped web client bundle copy: src/client/client.js not found");
+}
