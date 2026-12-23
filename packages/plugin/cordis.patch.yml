@@ -1,0 +1,31 @@
+- insert:
+    - id: dsh-swarm
+      name: 'dsh-swarm-plugin'
+      config: {}
+    - id: preset-swarm-native
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: swarm-native
+        name: Swarm Native
+        description: Minimal native-tool preset for dsh-swarm workers (zero PTC subprocesses, no nested subagents or interactive tools).
+        order: 99
+        plugins:
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000

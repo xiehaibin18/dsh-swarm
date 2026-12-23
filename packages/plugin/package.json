@@ -1,0 +1,27 @@
+{
+  "name": "dsh-swarm-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight swarm orchestration bridge plugin for BeepSeek Harness / DeepSeek Harness.",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js"
+  },
+  "files": [
+    "lib/index.js",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "build": "bun scripts/build.ts"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@herbin/dsh-swarm-protocol": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

@@ -1,0 +1,604 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SwarmClient } from "../../mcp/src/client.ts";
+import { open_swarm_repl } from "../../mcp/src/repl.ts";
+import type {
+  HostAgent,
+  HostAgentContext,
+  HostAgentHandle,
+  HostContext,
+  HostCreateAgentFromDataOptions,
+  HostCreateAgentOptions,
+  HostSessionData,
+  HostSessionEvent,
+  HostToolDefinition,
+  HostToolDispatchExecution,
+  HostToolExecutionResult,
+  HostUserMessage,
+} from "../src/host-types.ts";
+import { MemorySessionData } from "../src/memory-session-data.ts";
+import { SwarmManager } from "../src/runner.ts";
+import { start_swarm_uds_server, type SwarmUdsServerHandle } from "../src/server.ts";
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface SimulatedToolCall {
+  readonly name: string;
+  readonly args: unknown;
+  readonly durationMs?: number;
+  readonly resultText?: string;
+}
+
+interface SimulatedTurnPlan {
+  readonly delayMs?: number;
+  readonly steps?: ReadonlyArray<{
+    readonly toolCalls?: readonly SimulatedToolCall[];
+    readonly replyText?: string;
+  }>;
+  readonly replyText?: string;
+  readonly errorMessage?: string;
+}
+
+class MockBshHost {
+  readonly createdFromData: HostSessionData[] = [];
+  readonly createdPersisted: HostCreateAgentOptions[] = [];
+  readonly restrictions: Array<{ readonly sessionId: string; readonly allow?: readonly string[] }> = [];
+  readonly appendedEvents = new Map<string, Array<{ readonly type: string; readonly data: Record<string, unknown> }>>();
+  readonly receivedSources: string[] = [];
+  readonly toolConcurrency = { activeGrep: 0, peakGrep: 0 };
+  readonly hostTools = ["read", "read_image", "grep", "glob", "edit", "write", "apply_patch", "bash", "subagent", "workflow"];
+  disposedCount = 0;
+
+  private readonly planResolver: (prompt: string, turnIndex: number) => SimulatedTurnPlan;
+
+  constructor(planResolver: (prompt: string, turnIndex: number) => SimulatedTurnPlan) {
+    this.planResolver = planResolver;
+  }
+
+  create_context(): HostContext {
+    const host = this;
+    const sessionDataService = {
+      getState: () => undefined,
+      getStates: () => ({ asOfSeq: -1, states: {}, meta: {} }),
+    };
+
+    const create_mock_agent = async (
+      sessionId: string,
+      agentOptions: HostCreateAgentOptions["agentOptions"],
+      setup: HostCreateAgentOptions["setup"],
+      headerCwd?: string,
+      headerOrigin?: "subagent" | "side" | "rewind",
+    ): Promise<HostAgentHandle> => {
+      const listeners = new Map<string, Array<(...args: any[]) => any>>();
+      const scopedTools = new Map<string, HostToolDefinition>();
+      const guards: Array<(exec: any) => any> = [];
+      let restrictedAllow: readonly string[] | undefined;
+      let suppressedRuntime = false;
+      const sessionLog: Array<{ readonly type: string; readonly data: Record<string, unknown> }> = [];
+      host.appendedEvents.set(sessionId, sessionLog);
+
+      const emit = (event: string, ...args: unknown[]) => {
+        for (const fn of listeners.get(event) ?? []) {
+          fn(...args);
+        }
+      };
+
+      const run_waterfall = async <T>(event: string, args: unknown[], terminal: () => Promise<T>): Promise<T> => {
+        const list = listeners.get(event) ?? [];
+        const invoke = (idx: number): Promise<T> => {
+          if (idx >= list.length) return terminal();
+          return Promise.resolve(list[idx]!(...args, () => invoke(idx + 1)));
+        };
+        return invoke(0);
+      };
+
+      const agentCtx: HostAgentContext = {
+        tools: {
+          register(tool) {
+            scopedTools.set(tool.name, tool);
+            return () => {
+              scopedTools.delete(tool.name);
+            };
+          },
+          restrict(filter) {
+            if (filter.allow) {
+              for (const name of filter.allow) {
+                if (!host.hostTools.includes(name)) {
+                  throw new Error(`restrict allow contains unknown host tool: ${name}`);
+                }
+              }
+            }
+            restrictedAllow = filter.allow;
+            host.restrictions.push({ sessionId, allow: filter.allow });
+            return () => {};
+          },
+          guard(fn) {
+            guards.push(fn);
+            return () => {};
+          },
+          getAll() {
+            return host.hostTools.map((name) => ({ name }));
+          },
+        },
+        systemPrompt: {
+          section() {
+            return () => {};
+          },
+          suppressRuntimeContext() {
+            suppressedRuntime = true;
+            return () => {};
+          },
+          getSectionOrder() {
+            return 9500;
+          },
+        },
+        get() {
+          return undefined;
+        },
+        on(event, listener) {
+          const list = listeners.get(event) ?? [];
+          list.push(listener);
+          listeners.set(event, list);
+          return () => {
+            const idx = list.indexOf(listener);
+            if (idx !== -1) list.splice(idx, 1);
+          };
+        },
+      };
+
+      let seq = 0;
+      const append_session_event = (type: string, data: Record<string, unknown>) => {
+        seq += 1;
+        sessionLog.push({ type, data });
+        const ev: HostSessionEvent = { type, seq, time: Date.now(), data };
+        emit("session/event", agent.session, ev);
+      };
+
+      let status: "idle" | "running" = "idle";
+      let turnIndex = 0;
+      let activeController: AbortController | undefined;
+      let idlePromise = Promise.resolve();
+
+      const agent: HostAgent = {
+        id: sessionId,
+        ctx: agentCtx,
+        options: agentOptions ?? {},
+        get status() {
+          return status;
+        },
+        session: {
+          id: sessionId,
+          header: {
+            version: 4,
+            id: sessionId,
+            createdAt: Date.now(),
+            isSeeded: false,
+            ...(headerCwd ? { cwd: headerCwd } : {}),
+            ...(headerOrigin ? { origin: headerOrigin } : {}),
+          },
+          append: append_session_event,
+        },
+        followup(message: HostUserMessage) {
+          host.receivedSources.push(message.source.kind);
+          const promptText = message.content.map((b) => b.text ?? "").join("");
+          const currentTurn = ++turnIndex;
+          status = "running";
+          activeController = new AbortController();
+          const controller = activeController;
+
+          idlePromise = (async () => {
+            try {
+              const plan = host.planResolver(promptText, currentTurn);
+              if (plan.delayMs) {
+                await new Promise<void>((resolve, reject) => {
+                  const timer = setTimeout(resolve, plan.delayMs);
+                  controller.signal.addEventListener(
+                    "abort",
+                    () => {
+                      clearTimeout(timer);
+                      reject(new Error("aborted"));
+                    },
+                    { once: true },
+                  );
+                });
+              }
+
+              if (plan.errorMessage) {
+                append_session_event("turn/end", { reason: { kind: "error", message: plan.errorMessage } });
+                return;
+              }
+
+              const steps = plan.steps ?? [{ replyText: plan.replyText ?? `echo:${promptText}` }];
+              let turnConcluded = false;
+              for (let s = 0; s < steps.length; s += 1) {
+                if (controller.signal.aborted || turnConcluded) break;
+                const stepNum = s + 1;
+                const decision = await run_waterfall(
+                  "agent/pre-step",
+                  [{ agent, messages: [message], turn: currentTurn, step: stepNum, signal: controller.signal }],
+                  async () => ({ kind: "enter", messages: [message] }),
+                );
+                if ((decision as { kind?: string })?.kind === "reject") break;
+
+                append_session_event("step/start", { turn: currentTurn, step: stepNum });
+                const stepSpec = steps[s]!;
+
+                if (stepSpec.toolCalls && stepSpec.toolCalls.length > 0) {
+                  for (const call of stepSpec.toolCalls) {
+                    if (controller.signal.aborted) break;
+                    const exec: HostToolDispatchExecution & { concludeTurn(): void } = {
+                      name: call.name,
+                      args: call.args,
+                      agent,
+                      signal: controller.signal,
+                      concludeTurn() {
+                        turnConcluded = true;
+                      },
+                    };
+
+                    const guardDenial = guards.map((g) => g(exec)).find(Boolean);
+                    if (guardDenial) {
+                      const errRes: HostToolExecutionResult = { isError: true, error: { message: String(guardDenial) } };
+                      emit("tools/result", exec, errRes);
+                      continue;
+                    }
+
+                    const dispatch = async (): Promise<HostToolExecutionResult> => {
+                      const scoped = scopedTools.get(call.name);
+                      if (scoped) {
+                        try {
+                          const value = await scoped.execute(call.args, exec);
+                          return { isError: false, value, content: [{ type: "text", text: "ok" }] };
+                        } catch (error) {
+                          return {
+                            isError: true,
+                            error: { message: error instanceof Error ? error.message : String(error) },
+                          };
+                        }
+                      }
+
+                      if (restrictedAllow && !restrictedAllow.includes(call.name)) {
+                        return { isError: true, error: { message: `Tool ${call.name} is restricted` } };
+                      }
+
+                      if (call.name === "grep") {
+                        host.toolConcurrency.activeGrep += 1;
+                        host.toolConcurrency.peakGrep = Math.max(
+                          host.toolConcurrency.peakGrep,
+                          host.toolConcurrency.activeGrep,
+                        );
+                      }
+                      try {
+                        if (call.durationMs) await delay(call.durationMs);
+                        return {
+                          isError: false,
+                          content: [{ type: "text", text: call.resultText ?? `tool:${call.name}` }],
+                        };
+                      } finally {
+                        if (call.name === "grep") host.toolConcurrency.activeGrep -= 1;
+                      }
+                    };
+
+                    let toolResult = await run_waterfall("tools/execute", [exec], dispatch);
+                    const post = (await run_waterfall("tools/post-execute", [exec, toolResult], async () => ({
+                      kind: "accept",
+                    }))) as { kind?: string; content?: readonly any[] } | undefined;
+                    if (post?.kind === "replace" && post.content) {
+                      toolResult = { ...toolResult, content: post.content };
+                    }
+                    emit("tools/result", exec, toolResult);
+                  }
+                }
+
+                if (stepSpec.replyText !== undefined) {
+                  append_session_event("assistant/message", {
+                    message: { role: "assistant", content: [{ type: "text", text: stepSpec.replyText }] },
+                    usage: { inputTokens: 100, outputTokens: 25, totalTokens: 125 },
+                  });
+                }
+              }
+
+              append_session_event("turn/end", { reason: { kind: "completed" } });
+            } catch {
+              append_session_event("turn/end", { reason: { kind: "cancelled" } });
+            } finally {
+              status = "idle";
+            }
+          })();
+        },
+        steer(message: HostUserMessage) {
+          this.followup(message);
+        },
+        cancel() {
+          activeController?.abort("cancelled");
+        },
+        whenIdle() {
+          return idlePromise;
+        },
+      };
+
+      if (setup) {
+        await setup(agentCtx, agent);
+      }
+
+      // Silence unused lint check for suppressedRuntime
+      void suppressedRuntime;
+
+      return {
+        agent,
+        async dispose() {
+          activeController?.abort("disposed");
+          await idlePromise.catch(() => {});
+          host.disposedCount += 1;
+        },
+      };
+    };
+
+    return {
+      llm: {
+        listProviders: () => [
+          { id: "deepseek-gateway", displayName: "DeepSeek Gateway" },
+          { id: "openai-responses", displayName: "OpenAI Responses" },
+        ],
+        listModels: async (provider) =>
+          provider === "deepseek-gateway"
+            ? [{ id: "deepseek-chat", contextWindow: 131072 }]
+            : [{ id: "gpt-5", contextWindow: 400000 }],
+        getProviderOrder: () => ["deepseek-gateway", "openai-responses"],
+      },
+      sessionData: sessionDataService,
+      agents: {
+        async create(options: HostCreateAgentOptions) {
+          host.createdPersisted.push(options);
+          return create_mock_agent(
+            options.sessionId,
+            options.agentOptions,
+            options.setup,
+            options.meta?.cwd,
+            options.meta?.origin,
+          );
+        },
+        async createFromData(data: HostSessionData, options: HostCreateAgentFromDataOptions) {
+          host.createdFromData.push(data);
+          return create_mock_agent(
+            data.header.id,
+            options.agentOptions,
+            options.setup,
+            data.header.cwd,
+            data.header.origin,
+          );
+        },
+      },
+      get(name: string) {
+        if (name === "sessionData") return sessionDataService as never;
+        if (name === "agentDefaultModel") {
+          return { provider: "deepseek-gateway", model: "deepseek-chat" } as never;
+        }
+        return undefined;
+      },
+      effect() {
+        return () => {};
+      },
+      on() {
+        return () => {};
+      },
+    };
+  }
+}
+
+describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!();
+    }
+  });
+
+  function setup_harness(planResolver: (prompt: string, turnIndex: number) => SimulatedTurnPlan, laneLimits?: { search?: number }) {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-swarm-test-"));
+    const socketPath = join(dir, "swarm.sock");
+    const mockHost = new MockBshHost(planResolver);
+    const manager = new SwarmManager(mockHost.create_context(), {
+      socketPath,
+      laneLimits: { llm: 16, "io-light": 8, search: laneLimits?.search ?? 2, "exec-heavy": 1 },
+      ephemeralTtlMs: 60_000,
+    });
+    const server: SwarmUdsServerHandle = start_swarm_uds_server(socketPath, manager);
+    const client = new SwarmClient({ socketPath });
+
+    cleanups.push(async () => {
+      server.close();
+      await manager.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    return { socketPath, mockHost, manager, client };
+  }
+
+  test("binds 0600 UDS, uses pure-memory SessionData, non-user source, and returns health/models", async () => {
+    const { socketPath, mockHost, client } = setup_harness((prompt) => ({ replyText: `answer:${prompt}` }));
+
+    const mode = statSync(socketPath).mode & 0o777;
+    expect(mode).toBe(0o600);
+
+    const health = await client.health();
+    expect(health.ok).toBe(true);
+    expect(health.lanes.search.limit).toBe(2);
+
+    const models = (await client.models()) as { providers: Array<{ id: string; models: Array<{ id: string }> }> };
+    expect(models.providers.map((p) => p.id)).toEqual(["deepseek-gateway", "openai-responses"]);
+
+    const run = (await client.call_method("run", [{ prompt: "hello" }])) as {
+      runId: string;
+      status: string;
+      text: string;
+      usage: { totalTokens: number };
+    };
+    expect(run.status).toBe("completed");
+    expect(run.text).toBe("answer:hello");
+    expect(run.usage.totalTokens).toBe(125);
+
+    // Verified pure-memory createFromData path (zero persistence) and non-user source.
+    expect(mockHost.createdFromData.length).toBe(1);
+    expect(mockHost.createdFromData[0]).toBeInstanceOf(MemorySessionData);
+    expect(mockHost.createdPersisted.length).toBe(0);
+    expect(mockHost.receivedSources).toEqual(["dsh-swarm"]);
+
+    // Verified approval/policy=never and sandbox/mode=read-only seeded on session.
+    const events = mockHost.appendedEvents.get(`swarm-${run.runId}`) ?? [];
+    expect(events.some((e) => e.type === "approval/policy" && e.data.policy === "never")).toBe(true);
+    expect(events.some((e) => e.type === "sandbox/mode" && e.data.mode === "read-only")).toBe(true);
+  });
+
+  test("supports structured_output validation, retry, and capture", async () => {
+    const { client } = setup_harness(() => ({
+      steps: [
+        {
+          // First call has invalid schema (missing score), second call is valid.
+          toolCalls: [
+            { name: "structured_output", args: { summary: "bad" } },
+            { name: "structured_output", args: { summary: "ok", score: 9 } },
+          ],
+        },
+      ],
+    }));
+
+    const result = (await client.call_method("run", [
+      {
+        prompt: "Rate this module",
+        schema: {
+          type: "object",
+          properties: {
+            summary: { type: "string" },
+            score: { type: "integer", minimum: 1, maximum: 10 },
+          },
+          required: ["summary", "score"],
+          additionalProperties: false,
+        },
+      },
+    ])) as { status: string; structured: unknown };
+
+    expect(result.status).toBe("completed");
+    expect(result.structured).toEqual({ summary: "ok", score: 9 });
+  });
+
+  test("throttles concurrent grep tool calls via search lane across a parallel batch", async () => {
+    const { mockHost, client } = setup_harness(
+      (prompt) => ({
+        steps: [
+          {
+            toolCalls: [{ name: "grep", args: { pattern: prompt }, durationMs: 30 }],
+            replyText: `found:${prompt}`,
+          },
+        ],
+      }),
+      { search: 2 },
+    );
+
+    const tasks = Array.from({ length: 6 }, (_, i) => ({
+      prompt: `dir_${i}`,
+      profile: "readonly" as const,
+    }));
+
+    const batch = (await client.call_method("batch", [tasks, { concurrency: 6, label: "audit" }])) as {
+      batchId: string;
+      runIds: string[];
+    };
+    expect(batch.runIds.length).toBe(6);
+
+    // Wait with mode='any' first to verify pipelined wakeup, then drain until allDone.
+    let after = 0;
+    let wokeTimes = 0;
+    let finalWait;
+    while (true) {
+      finalWait = await client.wait_for_event({
+        batchId: batch.batchId,
+        mode: "any",
+        after,
+        timeoutMs: 5_000,
+      });
+      wokeTimes += 1;
+      after = finalWait.cursor;
+      if (finalWait.allDone) break;
+    }
+
+    expect(wokeTimes).toBeGreaterThanOrEqual(1);
+    expect(finalWait.runs.every((r) => r.status === "completed")).toBe(true);
+    // 6 agents ran in parallel, but grep lane capped concurrent rg calls to 2!
+    expect(mockHost.toolConcurrency.peakGrep).toBeLessThanOrEqual(2);
+    expect(mockHost.toolConcurrency.peakGrep).toBeGreaterThanOrEqual(1);
+
+    // Verify readonly whitelist excluded bash/write/subagent/workflow.
+    expect(mockHost.restrictions[0]?.allow).toEqual(["read", "read_image", "grep", "glob"]);
+  });
+
+  test("enforces maxSteps guard and supports followup, cancel, and dispose", async () => {
+    const { mockHost, client } = setup_harness((prompt, turnIndex) => {
+      if (prompt === "loop-forever") {
+        return {
+          steps: Array.from({ length: 5 }, (_, i) => ({
+            toolCalls: [{ name: "read", args: { path: `/tmp/${i}` } }],
+          })),
+        };
+      }
+      if (prompt === "slow-task") {
+        return { delayMs: 2_000, replyText: "never" };
+      }
+      return { replyText: `turn${turnIndex}:${prompt}` };
+    });
+
+    // 1. maxSteps enforcement
+    const capped = (await client.call_method("run", [
+      { prompt: "loop-forever", profile: "readonly", maxSteps: 2 },
+    ])) as { status: string; error: string; steps: number };
+    expect(capped.status).toBe("failed");
+    expect(capped.error).toContain("maxSteps");
+    expect(capped.steps).toBeLessThanOrEqual(2);
+
+    // 2. Followup turn on non-disposed run
+    const first = (await client.call_method("run", [{ prompt: "hello" }])) as { runId: string; text: string };
+    expect(first.text).toBe("turn1:hello");
+    await client.call_method("send", [first.runId, "follow up"]);
+    const waited = await client.wait_for_event({ ids: [first.runId], mode: "all", timeoutMs: 5_000 });
+    expect(waited.runs[0]?.text).toBe("turn2:follow up");
+
+    await client.call_method("dispose", [first.runId]);
+    expect(mockHost.disposedCount).toBeGreaterThanOrEqual(1);
+
+    // 3. Cancel slow run
+    const slow = (await client.call_method("spawn", [{ prompt: "slow-task" }])) as { runId: string };
+    await delay(20);
+    await client.call_method("cancel", [slow.runId, "stop now"]);
+    const slowAfter = (await client.call_method("result", [slow.runId])) as { status: string; error: string };
+    expect(slowAfter.status).toBe("cancelled");
+    expect(slowAfter.error).toBe("stop now");
+  });
+
+  test("executes multi-step swarm orchestration through QuickJS-WASI REPL with persistent bindings", async () => {
+    const { client } = setup_harness((prompt) => ({ replyText: prompt.toUpperCase() }));
+    const repl = await open_swarm_repl(client, { timeoutMs: 5_000 });
+    cleanups.push(() => repl.close());
+
+    const batchId = await repl.evaluate(`
+      const b = await swarm.batch([
+        { prompt: "alpha" },
+        { prompt: "beta" },
+        { prompt: "gamma" },
+      ], { concurrency: 3 });
+      b.batchId;
+    `);
+    expect(typeof batchId).toBe("string");
+
+    const aggregated = await repl.evaluate(`
+      const w = await swarm.wait({ batchId: b.batchId, mode: "all", timeoutMs: 5000 });
+      await swarm.dispose(b.batchId);
+      w.runs.map(r => r.text).sort();
+    `);
+    expect(aggregated).toEqual(["ALPHA", "BETA", "GAMMA"]);
+  });
+});
