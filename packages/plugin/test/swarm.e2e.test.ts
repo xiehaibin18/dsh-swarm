@@ -438,19 +438,23 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
     const models = (await client.models()) as { providers: Array<{ id: string; models: Array<{ id: string }> }> };
     expect(models.providers.map((p) => p.id)).toEqual(["deepseek-gateway", "openai-responses"]);
 
-    const run = (await client.call_method("run", [{ prompt: "hello" }])) as {
+    const run = (await client.call_method("run", [{ prompt: "hello", ephemeral: true }])) as {
       runId: string;
       status: string;
       text: string;
       usage: { totalTokens: number };
+      ephemeral: boolean;
     };
     expect(run.status).toBe("completed");
     expect(run.text).toBe("answer:hello");
     expect(run.usage.totalTokens).toBe(125);
+    expect(run.ephemeral).toBe(true);
 
-    // Verified pure-memory createFromData path (zero persistence) and non-user source.
+    // Verified opt-in ephemeral pure-memory createFromData path (zero persistence) with origin 'side'.
     expect(mockHost.createdFromData.length).toBe(1);
-    expect(mockHost.createdFromData[0]).toBeInstanceOf(MemorySessionData);
+    const memoryData = mockHost.createdFromData[0] as MemorySessionData;
+    expect(memoryData).toBeInstanceOf(MemorySessionData);
+    expect(memoryData.header.origin).toBe("side");
     expect(mockHost.createdPersisted.length).toBe(0);
     expect(mockHost.receivedSources).toEqual(["dsh-swarm"]);
 
@@ -458,6 +462,33 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
     const events = mockHost.appendedEvents.get(`swarm-${run.runId}`) ?? [];
     expect(events.some((e) => e.type === "approval/policy" && e.data.policy === "never")).toBe(true);
     expect(events.some((e) => e.type === "sandbox/mode" && e.data.mode === "read-only")).toBe(true);
+  });
+
+  test("defaults to persisted runs with origin side while visible runs opt out", async () => {
+    const { mockHost, client } = setup_harness((prompt) => ({ replyText: `persisted:${prompt}` }));
+
+    // Default is persisted (ephemeral: false) and hidden from desktop list/search via origin 'side'.
+    const hidden = (await client.call_method("run", [{ prompt: "hidden-default" }])) as {
+      status: string;
+      text: string;
+      ephemeral: boolean;
+    };
+    expect(hidden.status).toBe("completed");
+    expect(hidden.text).toBe("persisted:hidden-default");
+    expect(hidden.ephemeral).toBe(false);
+
+    // Explicit visible: true omits origin so the session surfaces in the desktop sidebar.
+    const visible = (await client.call_method("run", [{ prompt: "shown", visible: true }])) as {
+      status: string;
+      text: string;
+    };
+    expect(visible.status).toBe("completed");
+    expect(visible.text).toBe("persisted:shown");
+
+    expect(mockHost.createdFromData.length).toBe(0);
+    expect(mockHost.createdPersisted.length).toBe(2);
+    expect(mockHost.createdPersisted[0]?.meta?.origin).toBe("side");
+    expect(mockHost.createdPersisted[1]?.meta?.origin).toBeUndefined();
   });
 
   test("supports structured_output validation, retry, and capture", async () => {
@@ -584,6 +615,57 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
     expect(slowAfter.error).toBe("stop now");
   });
 
+  test("clear_disposed_history drops disposed runs and empty batches while retaining live history", async () => {
+    const { manager, client } = setup_harness((prompt) => ({ replyText: `done:${prompt}` }));
+
+    const kept_standalone = (await client.call_method("run", [{ prompt: "keep-standalone" }])) as {
+      runId: string;
+      status: string;
+    };
+    expect(kept_standalone.status).toBe("completed");
+
+    const disposed_standalone = (await client.call_method("run", [{ prompt: "drop-standalone" }])) as {
+      runId: string;
+      status: string;
+    };
+    expect(disposed_standalone.status).toBe("completed");
+    await manager.dispose({ runId: disposed_standalone.runId });
+
+    // A batch whose runs are all disposed becomes empty and is removed with them.
+    const emptied_batch = (await client.call_method("batch", [
+      [{ prompt: "b1" }, { prompt: "b2" }],
+      { concurrency: 2 },
+    ])) as { batchId: string; runIds: string[] };
+    expect(emptied_batch.runIds.length).toBe(2);
+    const emptied_wait = await client.wait_for_event({ batchId: emptied_batch.batchId, mode: "all", timeoutMs: 5_000 });
+    expect(emptied_wait.runs.every((r) => r.status === "completed")).toBe(true);
+    await manager.dispose({ batchId: emptied_batch.batchId });
+
+    // A batch with undisposed runs is retained untouched.
+    const kept_batch = (await client.call_method("batch", [
+      [{ prompt: "k1" }, { prompt: "k2" }],
+      { concurrency: 2 },
+    ])) as { batchId: string; runIds: string[] };
+    const kept_wait = await client.wait_for_event({ batchId: kept_batch.batchId, mode: "all", timeoutMs: 5_000 });
+    expect(kept_wait.runs.every((r) => r.status === "completed")).toBe(true);
+
+    const cleared = manager.clear_disposed_history();
+    expect([...cleared.clearedRunIds].sort()).toEqual(
+      [disposed_standalone.runId, ...emptied_batch.runIds].sort(),
+    );
+    expect(cleared.clearedBatchIds).toEqual([emptied_batch.batchId]);
+
+    const after = manager.get_observatory_snapshot();
+    expect(after.standaloneRuns.map((run) => run.runId)).toEqual([kept_standalone.runId]);
+    expect(after.batches.map((batch) => batch.batchId)).toEqual([kept_batch.batchId]);
+    expect(after.batches[0]?.runs.map((run) => run.runId)).toEqual(kept_batch.runIds);
+    expect(after.trackedRuns).toBe(3);
+    expect(after.trackedBatches).toBe(1);
+
+    // Idempotent once the disposed history is gone.
+    expect(manager.clear_disposed_history()).toEqual({ clearedRunIds: [], clearedBatchIds: [] });
+  });
+
   test("executes multi-step swarm orchestration through QuickJS-WASI REPL with persistent bindings", async () => {
     const { client } = setup_harness((prompt) => ({ replyText: prompt.toUpperCase() }));
     const repl = await open_swarm_repl(client, { timeoutMs: 5_000 });
@@ -608,6 +690,8 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
   });
 
   test("resolves profile-aware maxSteps defaults and enforces ceiling", () => {
+    // Persisted by default (ephemeral opt-in stays false unless requested).
+    expect(create_run_input.parse({ prompt: "default-persist" }).ephemeral).toBe(false);
     expect(create_run_input.parse({ prompt: "pure" }).maxSteps).toBe(DEFAULT_MAX_STEPS_BY_PROFILE.none);
     expect(create_run_input.parse({ prompt: "audit", profile: "readonly" }).maxSteps).toBe(
       DEFAULT_MAX_STEPS_BY_PROFILE.readonly,

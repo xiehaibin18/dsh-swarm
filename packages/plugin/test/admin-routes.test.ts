@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import {
   ADMIN_CANCEL_PATH,
+  ADMIN_CLEAR_HISTORY_PATH,
   ADMIN_DISPOSE_PATH,
   ADMIN_LANES_PATH,
   ADMIN_STATUS_PATH,
@@ -235,10 +236,104 @@ describe("Observatory hot lanes and admin routes", () => {
       expect(counts().disposedCount).toBeGreaterThanOrEqual(1);
     }
 
-    // 6. Disposer unregisters all 4 routes
-    expect(routes.size).toBe(4);
+    // 6. Disposer unregisters all 5 routes
+    expect(routes.size).toBe(5);
     unregister();
     expect(routes.size).toBe(0);
+    await manager.shutdown();
+  });
+
+  test("clear-history route is owner-only, POST-only, and prunes disposed history", async () => {
+    const routes = new Map<string, HostWebServerRoute>();
+    const webServer: HostWebServer = {
+      register(route) {
+        routes.set(route.path, route);
+        return () => {
+          routes.delete(route.path);
+        };
+      },
+    };
+
+    const { ctx } = create_minimal_host();
+    const manager = new SwarmManager(ctx, { socketPath: "/tmp/test-clear-history.sock" });
+    manager.set_listening(true);
+    const unregister = register_admin_routes(webServer, manager);
+
+    const owner: HostPeer = { id: "owner-1", principal: { kind: "owner" } };
+    const guest: HostPeer = { id: "guest-1", principal: { kind: "guest" } };
+
+    const base = {
+      provider: "opencode-go-live",
+      model: "deepseek-v4.1-flash",
+      profile: "none" as const,
+      maxSteps: 4,
+      timeoutMs: 30_000,
+      ephemeral: false,
+      visible: false,
+    };
+
+    const kept_run = await manager.create_run({ ...base, prompt: "kept standalone" });
+    const disposed_run = await manager.create_run({ ...base, prompt: "disposed standalone" });
+    const emptied_batch = await manager.create_batch({
+      tasks: [{ ...base, prompt: "emptied batch task" }],
+      concurrency: 1,
+    });
+    const kept_batch = await manager.create_batch({
+      tasks: [{ ...base, prompt: "kept batch task" }],
+      concurrency: 1,
+    });
+
+    await manager.dispose({ runId: disposed_run.runId });
+    await manager.dispose({ batchId: emptied_batch.batchId });
+
+    // Non-owner rejected with 403
+    {
+      const mock = create_mock_res();
+      await routes.get(ADMIN_CLEAR_HISTORY_PATH)!.handler(create_mock_req("POST", {}), mock.res, guest);
+      expect(mock.result().status).toBe(403);
+    }
+
+    // GET rejected with 405
+    {
+      const mock = create_mock_res();
+      await routes.get(ADMIN_CLEAR_HISTORY_PATH)!.handler(create_mock_req("GET"), mock.res, owner);
+      expect(mock.result().status).toBe(405);
+    }
+
+    // Owner POST clears disposed runs and the now-empty batch
+    const emptied_batch_run_id = emptied_batch.runIds[0]!;
+    {
+      const mock = create_mock_res();
+      await routes.get(ADMIN_CLEAR_HISTORY_PATH)!.handler(create_mock_req("POST", {}), mock.res, owner);
+      const res = mock.result();
+      expect(res.status).toBe(200);
+      expect(res.json.ok).toBe(true);
+      expect([...res.json.clearedRunIds].sort()).toEqual([disposed_run.runId, emptied_batch_run_id].sort());
+      expect(res.json.clearedBatchIds).toEqual([emptied_batch.batchId]);
+    }
+
+    // Subsequent status reflects the cleared history: only undisposed runs/batches remain
+    {
+      const mock = create_mock_res();
+      await routes.get(ADMIN_STATUS_PATH)!.handler(create_mock_req("GET"), mock.res, owner);
+      const res = mock.result();
+      expect(res.status).toBe(200);
+      expect(res.json.standaloneRuns.map((run: { runId: string }) => run.runId)).toEqual([kept_run.runId]);
+      expect(res.json.batches.map((batch: { batchId: string }) => batch.batchId)).toEqual([kept_batch.batchId]);
+      expect(res.json.trackedRuns).toBe(2);
+      expect(res.json.trackedBatches).toBe(1);
+    }
+
+    // Clearing again finds nothing left to prune
+    {
+      const mock = create_mock_res();
+      await routes.get(ADMIN_CLEAR_HISTORY_PATH)!.handler(create_mock_req("POST", {}), mock.res, owner);
+      const res = mock.result();
+      expect(res.status).toBe(200);
+      expect(res.json).toEqual({ ok: true, clearedRunIds: [], clearedBatchIds: [] });
+    }
+
+    unregister();
     await manager.shutdown();
   });
 });

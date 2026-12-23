@@ -8,6 +8,7 @@ export const ADMIN_STATUS_PATH = "/api/dsh-swarm/admin/status";
 export const ADMIN_LANES_PATH = "/api/dsh-swarm/admin/lanes";
 export const ADMIN_CANCEL_PATH = "/api/dsh-swarm/admin/cancel";
 export const ADMIN_DISPOSE_PATH = "/api/dsh-swarm/admin/dispose";
+export const ADMIN_CLEAR_HISTORY_PATH = "/api/dsh-swarm/admin/clear-history";
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -161,6 +162,16 @@ export function register_admin_routes(webServer: HostWebServer, manager: SwarmMa
       ? await manager.dispose_all()
       : await manager.dispose({ runId: input.runId, batchId: input.batchId });
     send_json(res, 200, result);
+  });
+
+  route(ADMIN_CLEAR_HISTORY_PATH, (req, res, peer) => {
+    if (!assert_owner(res, peer)) return;
+    if ((req.method ?? "GET").toUpperCase() !== "POST") {
+      send_json(res, 405, { code: "method_not_allowed", message: "Use POST for the admin clear-history route." });
+      return;
+    }
+    const result = manager.clear_disposed_history();
+    send_json(res, 200, { ok: true, ...result });
   });
 
   return () => {

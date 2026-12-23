@@ -8,6 +8,7 @@ window.__ModuleLoader__.load({
     const ADMIN_LANES = '/api/dsh-swarm/admin/lanes';
     const ADMIN_CANCEL = '/api/dsh-swarm/admin/cancel';
     const ADMIN_DISPOSE = '/api/dsh-swarm/admin/dispose';
+    const ADMIN_CLEAR_HISTORY = '/api/dsh-swarm/admin/clear-history';
 
     const LANES = ['llm', 'io-light', 'search', 'exec-heavy'];
     const LANE_LABEL_KEYS = {
@@ -66,11 +67,11 @@ window.__ModuleLoader__.load({
         laneInvalid: '车道上限必须是 1～64 的整数。',
 
         emergencyTitle: '应急控制',
-        emergencyHint: '遇到失控或需要立即止损时使用：取消会中止全部活跃与排队任务，释放会回收已结束任务的 Agent 句柄与内存。',
+        emergencyHint: '遇到失控或需要立即止损时使用：取消会中止全部活跃与排队任务；释放会回收已结束任务的内存 Agent 句柄（可复盘会话仍保留供查看）。',
         cancelAll: '取消全部活跃任务',
         disposeAll: '释放全部任务',
         confirmCancelAll: '确定取消全部活跃任务（含排队中）？该操作不可撤销。',
-        confirmDisposeAll: '确定释放全部任务句柄？释放后将无法再读取任务结果。',
+        confirmDisposeAll: '确定释放全部任务的内存句柄？释放后将不能再向其追问，但可复盘会话仍可跳转查看。',
 
         liveTitle: '实时批次与独立任务',
         liveHint: '批次可折叠展示；单个任务与整个批次都支持一键取消或释放。',
@@ -99,6 +100,9 @@ window.__ModuleLoader__.load({
         statusCancelled: '已取消',
         disposedTag: '已释放',
         ephemeralTag: '纯内存',
+        persistedTag: '可复盘',
+        openSession: '查看会话',
+        ephemeralDisposedHint: '纯内存会话已释放，无法跳转查看',
         profileNone: '无工具',
         profileReadonly: '只读',
         profileWorkspace: '工作区可写',
@@ -122,6 +126,9 @@ window.__ModuleLoader__.load({
 
         cancelledCount: '已取消 {count} 个任务',
         disposedCount: '已释放 {count} 个任务',
+        clearHistory: '清空已释放历史',
+        confirmClearHistory: '确定从看板移除全部已释放的历史记录？（已落盘的会话文件不会被删除）',
+        clearedHistoryCount: '已清空 {count} 条历史记录',
         nothingAffected: '没有需要处理的任务。',
         errorPrefix: '操作失败：',
         unknownError: '未知错误',
@@ -166,11 +173,11 @@ window.__ModuleLoader__.load({
         laneInvalid: 'Lane limits must be whole numbers between 1 and 64.',
 
         emergencyTitle: 'Emergency controls',
-        emergencyHint: 'Use when the swarm runs away or needs an immediate stop: Cancel aborts all active and queued runs; Dispose reclaims agent handles and memory for finished runs.',
+        emergencyHint: 'Use when the swarm runs away or needs an immediate stop: Cancel aborts active/queued runs; Dispose reclaims live in-memory agent handles (saved sessions remain viewable).',
         cancelAll: 'Cancel all active',
         disposeAll: 'Dispose all',
         confirmCancelAll: 'Cancel every active and queued run? This cannot be undone.',
-        confirmDisposeAll: 'Dispose all run handles? Results will no longer be readable.',
+        confirmDisposeAll: 'Dispose all live agent handles? Follow-up turns will be disabled, while saved sessions remain viewable.',
 
         liveTitle: 'Live batches & standalone runs',
         liveHint: 'Batches collapse for a compact view; cancel or dispose a single run or a whole batch in one click.',
@@ -199,6 +206,9 @@ window.__ModuleLoader__.load({
         statusCancelled: 'Cancelled',
         disposedTag: 'Disposed',
         ephemeralTag: 'In-memory',
+        persistedTag: 'Saved',
+        openSession: 'Open session',
+        ephemeralDisposedHint: 'In-memory session was disposed and cannot be opened',
         profileNone: 'No tools',
         profileReadonly: 'Read-only',
         profileWorkspace: 'Workspace write',
@@ -222,6 +232,9 @@ window.__ModuleLoader__.load({
 
         cancelledCount: 'Cancelled {count} run(s)',
         disposedCount: 'Disposed {count} run(s)',
+        clearHistory: 'Clear disposed history',
+        confirmClearHistory: 'Remove all disposed runs from this view? Saved session logs on disk will not be deleted.',
+        clearedHistoryCount: 'Cleared {count} history record(s)',
         nothingAffected: 'Nothing needed attention.',
         errorPrefix: 'Action failed: ',
         unknownError: 'Unknown error',
@@ -578,6 +591,14 @@ window.__ModuleLoader__.load({
       mainSubtitle: { margin: 0, fontSize: '13px', lineHeight: 1.5, opacity: 0.72 },
     };
 
+    /**
+     * Disabled buttons must look unmistakably inert: browsers do not dim styled
+     * buttons on their own, so every `disabled` button uses this wrapper.
+     */
+    function btnStyle(base, disabled) {
+      return disabled ? { ...base, opacity: 0.36, cursor: 'not-allowed', filter: 'grayscale(0.35)' } : base;
+    }
+
     // ---------------------------------------------------------------------
     // Left-sidebar global panel contributions.
     // ---------------------------------------------------------------------
@@ -670,7 +691,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Full-page Observatory panel: the shell official global panels use. */
-    function SwarmMainPanel({ t }) {
+    function SwarmMainPanel({ t, onOpenSession }) {
       const isDarwin = typeof document !== 'undefined'
         && document.documentElement
         && document.documentElement.getAttribute('data-platform') === 'darwin';
@@ -694,7 +715,7 @@ window.__ModuleLoader__.load({
               },
               h('h1', { style: styles.mainTitle }, t('title')),
             ),
-            h(SwarmObservatoryPage, { t, standalone: true }),
+            h(SwarmObservatoryPage, { t, standalone: true, onOpenSession }),
           ),
         ),
       );
@@ -705,8 +726,8 @@ window.__ModuleLoader__.load({
      * the dedicated panel, falling back to the full inline body when no shell
      * layout can select panels.
      */
-    function SwarmPluginSettingsCard({ t, openPanel }) {
-      if (typeof openPanel !== 'function') return h(SwarmObservatoryPage, { t });
+    function SwarmPluginSettingsCard({ t, openPanel, onOpenSession }) {
+      if (typeof openPanel !== 'function') return h(SwarmObservatoryPage, { t, onOpenSession });
       return h(SwarmPluginSettingsSummary, { t, openPanel });
     }
 
@@ -772,7 +793,7 @@ window.__ModuleLoader__.load({
             h('span', { style: styles.spacer }),
             h(
               'button',
-              { type: 'button', style: styles.btnSecondary, disabled: refreshing, onClick: () => void refresh() },
+              { type: 'button', style: btnStyle(styles.btnSecondary, refreshing), disabled: refreshing, onClick: () => void refresh() },
               refreshing ? t('refreshing') : t('refresh'),
             ),
           ),
@@ -853,12 +874,15 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function RunRow({ run, t, busy, onCancel, onDispose }) {
+    function RunRow({ run, t, busy, onCancel, onDispose, onOpenSession }) {
       const info = statusInfo(t, run.status);
       const name = runDisplayName(run);
       const isActive = run.status === 'queued' || run.status === 'running';
       const canCancel = isActive && !run.disposed;
       const canDispose = !isActive && !run.disposed;
+      const hasSession = Boolean(run.sessionId);
+      const canOpenSession = typeof onOpenSession === 'function' && (!run.ephemeral || !run.disposed);
+      const openSessionTitle = run.ephemeral && run.disposed ? t('ephemeralDisposedHint') : undefined;
       const durationMs = runDurationMs(run);
       const tokens = runTokens(run);
       const meta = [];
@@ -880,7 +904,7 @@ window.__ModuleLoader__.load({
             h('strong', { style: styles.runName, title: run.runId }, name),
             run.label && h('span', { style: styles.monoInline }, run.runId),
             h('span', { style: styles.badge(info.tone) }, info.label),
-            run.ephemeral && h('span', { style: styles.badge('neutral') }, t('ephemeralTag')),
+            h('span', { style: styles.badge('neutral') }, run.ephemeral ? t('ephemeralTag') : t('persistedTag')),
             run.disposed && h('span', { style: styles.badge('neutral') }, t('disposedTag')),
           ),
           h('div', { style: styles.muted }, meta.join(' · ')),
@@ -898,21 +922,38 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: styles.runActions },
-          h(
-            'button',
-            { type: 'button', style: styles.btnSecondary, disabled: busy || !canCancel, onClick: () => onCancel(run) },
-            t('cancel'),
-          ),
-          h(
-            'button',
-            { type: 'button', style: styles.btnDanger, disabled: busy || !canDispose, onClick: () => onDispose(run) },
-            t('dispose'),
-          ),
+          hasSession &&
+            h(
+              'button',
+              {
+                type: 'button',
+                style: btnStyle(styles.btnSecondary, !canOpenSession),
+                disabled: !canOpenSession,
+                title: openSessionTitle,
+                onClick: () => {
+                  if (canOpenSession) onOpenSession(run.sessionId);
+                },
+              },
+              t('openSession'),
+            ),
+          // Settled, disposed rows never look like they still need manual disposal.
+          !run.disposed &&
+            h(
+              'button',
+              { type: 'button', style: btnStyle(styles.btnSecondary, busy || !canCancel), disabled: busy || !canCancel, onClick: () => onCancel(run) },
+              t('cancel'),
+            ),
+          !run.disposed &&
+            h(
+              'button',
+              { type: 'button', style: btnStyle(styles.btnDanger, busy || !canDispose), disabled: busy || !canDispose, onClick: () => onDispose(run) },
+              t('dispose'),
+            ),
         ),
       );
     }
 
-    function BatchGroup({ batch, t, busy, expanded, onToggle, onCancel, onDispose, onCancelRun, onDisposeRun }) {
+    function BatchGroup({ batch, t, busy, expanded, onToggle, onCancel, onDispose, onCancelRun, onDisposeRun, onOpenSession }) {
       const runs = Array.isArray(batch.runs) ? batch.runs : [];
       const total = Number.isFinite(batch.total) ? batch.total : runs.length;
       const settled = (batch.completed || 0) + (batch.failed || 0) + (batch.cancelled || 0);
@@ -952,16 +993,20 @@ window.__ModuleLoader__.load({
             .filter(([, n]) => Number(n) > 0)
             .map(([key, n, tone]) => h('span', { key, style: styles.badge(tone) }, t(key, { count: n }))),
           h('span', { style: styles.spacer }),
-          h(
-            'button',
-            { type: 'button', style: styles.btnSecondary, disabled: busy || !hasActive, onClick: () => onCancel(batch) },
-            t('cancelBatch'),
-          ),
-          h(
-            'button',
-            { type: 'button', style: styles.btnDanger, disabled: busy || !hasDisposable, onClick: () => onDispose(batch) },
-            t('disposeBatch'),
-          ),
+          // Once every run in the batch is disposed, drop the batch actions so
+          // settled batches never look like they still need handling.
+          (hasActive || hasDisposable) &&
+            h(
+              'button',
+              { type: 'button', style: btnStyle(styles.btnSecondary, busy || !hasActive), disabled: busy || !hasActive, onClick: () => onCancel(batch) },
+              t('cancelBatch'),
+            ),
+          (hasActive || hasDisposable) &&
+            h(
+              'button',
+              { type: 'button', style: btnStyle(styles.btnDanger, busy || !hasDisposable), disabled: busy || !hasDisposable, onClick: () => onDispose(batch) },
+              t('disposeBatch'),
+            ),
           h(
             'div',
             { style: styles.batchBar, role: 'progressbar', 'aria-label': batchDisplayName(batch, t), 'aria-valuemin': 0, 'aria-valuemax': total, 'aria-valuenow': settled },
@@ -981,13 +1026,13 @@ window.__ModuleLoader__.load({
             runs.length === 0
               ? h('div', { style: { ...styles.runRow, ...styles.muted } }, t('noRuns'))
               : runs.map((run) =>
-                  h(RunRow, { key: run.runId, run, t, busy, onCancel: onCancelRun, onDispose: onDisposeRun }),
+                  h(RunRow, { key: run.runId, run, t, busy, onCancel: onCancelRun, onDispose: onDisposeRun, onOpenSession }),
                 ),
           ),
       );
     }
 
-    function SwarmObservatoryPage({ t, standalone: standaloneShell }) {
+    function SwarmObservatoryPage({ t, standalone: standaloneShell, onOpenSession }) {
       const [status, setStatus] = React.useState(null);
       const [loading, setLoading] = React.useState(true);
       const [busy, setBusy] = React.useState(false);
@@ -1086,6 +1131,22 @@ window.__ModuleLoader__.load({
         flashNotice(ids.length > 0 ? t('disposedCount', { count: ids.length }) : t('nothingAffected'));
       };
 
+      const requestClearHistory = async (fallbackCount) => {
+        if (!window.confirm(t('confirmClearHistory'))) return;
+        const res = await postAdmin(ADMIN_CLEAR_HISTORY, {});
+        if (!res) return;
+        const count = Array.isArray(res.clearedRunIds)
+          ? res.clearedRunIds.length
+          : Array.isArray(res.cleared)
+            ? res.cleared.length
+            : Number.isFinite(res.cleared)
+              ? res.cleared
+              : Number.isFinite(res.clearedCount)
+                ? res.clearedCount
+                : fallbackCount;
+        flashNotice(t('clearedHistoryCount', { count }));
+      };
+
       const handleLaneChange = (laneKey, value) => {
         setLaneDraft((prev) => ({ ...prev, [laneKey]: value }));
       };
@@ -1157,6 +1218,11 @@ window.__ModuleLoader__.load({
       const lanes = status.lanes || {};
       const batches = Array.isArray(status.batches) ? status.batches : [];
       const standalone = Array.isArray(status.standaloneRuns) ? status.standaloneRuns : [];
+      const disposedCount =
+        batches.reduce(
+          (acc, batch) => acc + (Array.isArray(batch.runs) ? batch.runs.filter((r) => r && r.disposed).length : 0),
+          0,
+        ) + standalone.filter((r) => r && r.disposed).length;
       const totals = status.totals || {};
       const mcpJson = buildMcpJson(status.socketPath);
 
@@ -1201,7 +1267,7 @@ window.__ModuleLoader__.load({
                 'button',
                 {
                   type: 'button',
-                  style: styles.btnSecondary,
+                  style: btnStyle(styles.btnSecondary, loading || busy),
                   disabled: loading || busy,
                   onClick: () => void loadStatus(),
                 },
@@ -1250,7 +1316,7 @@ window.__ModuleLoader__.load({
             h('h4', { style: styles.sectionTitle }, t('lanesTitle')),
             h(
               'button',
-              { type: 'button', style: styles.btnPrimary, disabled: busy, onClick: () => void handleSaveLimits() },
+              { type: 'button', style: btnStyle(styles.btnPrimary, busy), disabled: busy, onClick: () => void handleSaveLimits() },
               t('saveLimits'),
             ),
           ),
@@ -1292,7 +1358,7 @@ window.__ModuleLoader__.load({
               'button',
               {
                 type: 'button',
-                style: styles.btnDanger,
+                style: btnStyle(styles.btnDanger, busy || activeRuns === 0),
                 disabled: busy || activeRuns === 0,
                 onClick: () => void requestCancel({ all: true }, t('confirmCancelAll')),
               },
@@ -1302,7 +1368,7 @@ window.__ModuleLoader__.load({
               'button',
               {
                 type: 'button',
-                style: styles.btnDanger,
+                style: btnStyle(styles.btnDanger, busy),
                 disabled: busy,
                 onClick: () => void requestDispose({ all: true }, t('confirmDisposeAll')),
               },
@@ -1319,7 +1385,21 @@ window.__ModuleLoader__.load({
             'div',
             { style: styles.row },
             h('h4', { style: styles.sectionTitle }, t('liveTitle')),
-            h('span', { style: styles.muted }, t('liveSummary', { batches: batches.length, standalone: standalone.length })),
+            h(
+              'div',
+              { style: styles.inline },
+              h('span', { style: styles.muted }, t('liveSummary', { batches: batches.length, standalone: standalone.length })),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  style: btnStyle(styles.btnSecondary, busy || disposedCount === 0),
+                  disabled: busy || disposedCount === 0,
+                  onClick: () => void requestClearHistory(disposedCount),
+                },
+                t('clearHistory'),
+              ),
+            ),
           ),
           h('div', { style: styles.muted }, t('liveHint')),
           batches.length === 0 && standalone.length === 0
@@ -1343,6 +1423,7 @@ window.__ModuleLoader__.load({
                         onDispose: (b) => void requestDispose({ batchId: b.batchId }, t('confirmDisposeBatch', { label: batchDisplayName(b, t) })),
                         onCancelRun: (r) => void requestCancel({ runId: r.runId }, t('confirmCancelRun', { label: runDisplayName(r) })),
                         onDisposeRun: (r) => void requestDispose({ runId: r.runId }, t('confirmDisposeRun', { label: runDisplayName(r) })),
+                        onOpenSession,
                       }),
                     ),
                   ),
@@ -1362,6 +1443,7 @@ window.__ModuleLoader__.load({
                           busy,
                           onCancel: (r) => void requestCancel({ runId: r.runId }, t('confirmCancelRun', { label: runDisplayName(r) })),
                           onDispose: (r) => void requestDispose({ runId: r.runId }, t('confirmDisposeRun', { label: runDisplayName(r) })),
+                          onOpenSession,
                         }),
                       ),
                     ),
@@ -1401,6 +1483,18 @@ window.__ModuleLoader__.load({
           }
           return null;
         };
+        // Resolves the host's workspace session opener lazily so the panel can
+        // follow a uiWorkspace that is attached or replaced after mount.
+        const resolveOpenSession = () => {
+          const uiWorkspace = ctx.get ? ctx.get('uiWorkspace') : ctx.uiWorkspace;
+          if (uiWorkspace && typeof uiWorkspace.openSession === 'function') {
+            return (sessionId) => {
+              const ws = ctx.get ? ctx.get('uiWorkspace') : ctx.uiWorkspace;
+              if (ws && typeof ws.openSession === 'function') ws.openSession(sessionId);
+            };
+          }
+          return null;
+        };
 
         // 1. The full-height global main panel.
         ctx.slots.inject('main', () =>
@@ -1410,7 +1504,7 @@ window.__ModuleLoader__.load({
               key: PANEL_ID,
               locale: 'dshSwarm',
             },
-            ({ t }) => h(SwarmMainPanel, { t }),
+            ({ t }) => h(SwarmMainPanel, { t, onOpenSession: resolveOpenSession() }),
           ),
         );
 
@@ -1448,7 +1542,7 @@ window.__ModuleLoader__.load({
               key: 'dsh-swarm-plugin',
               locale: 'dshSwarm',
             },
-            ({ t }) => h(SwarmPluginSettingsCard, { t, openPanel: resolveOpenPanel() }),
+            ({ t }) => h(SwarmPluginSettingsCard, { t, openPanel: resolveOpenPanel(), onOpenSession: resolveOpenSession() }),
           ),
         );
       },

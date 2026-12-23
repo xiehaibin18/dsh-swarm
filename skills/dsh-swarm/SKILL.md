@@ -5,7 +5,9 @@ description: >-
   `wait_for_event` tool) to dispatch parallel multi-model swarm batches,
   sharded codebase audits, structured JSON extractions, or cross-model
   verification through the local DeepSeek Harness / BeepSeek Harness (DSH/BSH)
-  host with pure-memory ephemeral runs and resource-lane throttling. Use
+  host with persisted-by-default runs hidden from the desktop sidebar list/search
+  (`origin: 'side'`, reviewable anytime from the Swarm Observatory), opt-in
+  pure-memory `ephemeral: true` runs, and resource-lane throttling. Use
   dsh-acp instead for single-session interactive coding or desktop session
   inspection.
 ---
@@ -56,7 +58,7 @@ The `dsh_swarm` MCP server connects to the local `dsh-swarm-plugin` inside the r
    - **`profile: "none"`** (default, default `maxSteps: 12`): zero tools, minimal prompt (~350 input tokens), fastest and cheapest for pure reasoning, classification, or JSON extraction.
    - **`profile: "readonly"`** (default `maxSteps: 24`): mounts the lean `swarm-native` preset (zero PTC subprocesses) and restricts to `read`, `read_image`, `grep`, `glob`.
    - **`profile: "workspace"`** (default `maxSteps: 40`, ceiling `200`): adds `edit`, `write`, `apply_patch`, `bash` (sandboxed `workspace-write`, non-persistent). Always pass `cwd`.
-   - Use `allowTools: [...]` to fine-tune the whitelist. Use `ephemeral: false, visible: true` only when you intentionally want a persisted run visible in the BSH desktop sidebar.
+   - Use `allowTools: [...]` to fine-tune the whitelist. Runs are **persisted by default** (`ephemeral: false`) with `origin: "side"` (hidden from the desktop sidebar session list/search, yet clickable anytime from the Swarm Observatory to inspect the full workflow). Pass `ephemeral: true` for zero-disk throwaway pure-memory runs, or `visible: true` to also show a persisted run in the desktop sidebar.
 
 3. **Wait outside `js` with `wait_for_event`**:
    ```json
@@ -72,12 +74,12 @@ The `dsh_swarm` MCP server connects to the local `dsh-swarm-plugin` inside the r
    await swarm.result(runId)
    await swarm.send(runId, "Refine item 2.", { mode: "followup" }) // or "steer"
    await swarm.cancel(batchId) // accepts batchId or runId
-   await swarm.dispose(batchId) // always dispose ephemeral runs when done
+   await swarm.dispose(batchId) // always dispose live agent handles when done (persisted logs remain viewable)
    ```
 
 ## Rules & Constraints
 
-- **Always dispose finished batches/runs**: Call `await swarm.dispose(id)` once you have extracted results so in-memory scopes are released immediately instead of waiting for the 10-minute ephemeral TTL.
+- **Always dispose finished batches/runs**: Call `await swarm.dispose(id)` once you have extracted results so live in-memory agent scopes are released immediately instead of waiting for the 10-minute idle TTL (persisted runs remain reviewable in the BSH Swarm Observatory even after disposal).
 - **No interactive approvals**: Swarm workers pin `approval/policy = "never"` and `sandbox/mode` (`read-only` or `workspace-write`). Operations requiring interactive approval fail closed deterministically.
 - **Built-in resource lanes**: Tool calls from swarm workers are automatically throttled across lanes (`llm: 16`, `io-light: 8`, `search: 2`, `exec-heavy: 1`) without affecting human desktop sessions; cancelled runs evict queued tool calls immediately.
 - **REPL sandbox**: Inside `js`, only `swarm` is available (no filesystem, shell, `fetch`, or imports). Wrap ad-hoc snippets in `{ ... }` blocks or assign to `globalThis.<name>` to avoid `SyntaxError: redeclaration`.

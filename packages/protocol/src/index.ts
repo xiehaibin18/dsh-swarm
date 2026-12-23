@@ -48,7 +48,7 @@ export const create_run_input = z.object({
   cwd: z.string().min(1).optional(),
   maxSteps: z.number().int().min(1).max(MAX_STEPS_LIMIT).optional(),
   timeoutMs: z.number().int().min(1_000).max(1_800_000).default(300_000),
-  ephemeral: z.boolean().default(true),
+  ephemeral: z.boolean().default(false),
   visible: z.boolean().default(false),
 }).transform((input) => ({
   ...input,

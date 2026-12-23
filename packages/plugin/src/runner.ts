@@ -61,6 +61,7 @@ const DEFAULT_PURE_SYSTEM_PROMPT = "You are a concise, accurate assistant. Follo
 const DEFAULT_TOOL_SYSTEM_PROMPT =
   "You are a focused worker agent. Use the available tools efficiently to complete the task and report concise, evidence-based results.";
 const DEFAULT_EPHEMERAL_TTL_MS = 10 * 60_000;
+const MAX_RETAINED_DISPOSED_RUNS = 100;
 const MAX_TOOL_OUTPUT_CHARS = 64_000;
 const TERMINAL_STATUSES = new Set<RunStatus>(["completed", "failed", "cancelled"]);
 
@@ -545,6 +546,50 @@ export class SwarmManager {
     return { disposedRunIds };
   }
 
+  clear_disposed_history(): { readonly clearedRunIds: string[]; readonly clearedBatchIds: string[] } {
+    const clearedRunIds: string[] = [];
+    for (const run of this.runs.values()) {
+      if (run.disposed) clearedRunIds.push(run.runId);
+    }
+    const clearedBatchIds = this.remove_runs_from_history(clearedRunIds);
+    return { clearedRunIds, clearedBatchIds };
+  }
+
+  private remove_runs_from_history(runIds: readonly string[]): string[] {
+    if (runIds.length === 0) return [];
+    const removed = new Set(runIds);
+    for (const runId of removed) this.runs.delete(runId);
+
+    const clearedBatchIds: string[] = [];
+    for (const batch of [...this.batches.values()]) {
+      const remaining = batch.runIds.filter((id) => !removed.has(id));
+      if (remaining.length === batch.runIds.length) continue;
+      batch.runIds.length = 0;
+      batch.runIds.push(...remaining);
+      if (batch.runIds.length === 0) {
+        this.batches.delete(batch.batchId);
+        clearedBatchIds.push(batch.batchId);
+      }
+    }
+    return clearedBatchIds;
+  }
+
+  private prune_disposed_history(): void {
+    const disposed = [...this.runs.values()]
+      .map((run, index) => ({ run, index }))
+      .filter((entry) => entry.run.disposed)
+      .sort(
+        (a, b) =>
+          (a.run.finishedAt ?? a.run.createdAt) - (b.run.finishedAt ?? b.run.createdAt) ||
+          a.index - b.index,
+      );
+
+    const overflow = disposed.length - MAX_RETAINED_DISPOSED_RUNS;
+    if (overflow <= 0) return;
+
+    this.remove_runs_from_history(disposed.slice(0, overflow).map((entry) => entry.run.runId));
+  }
+
   get_observatory_snapshot(): ObservatorySnapshot {
     const allRuns = [...this.runs.values()];
 
@@ -834,7 +879,7 @@ export class SwarmManager {
       ...(run.usage !== undefined ? { usage: run.usage } : {}),
       ...(run.startedAt !== null ? { durationMs: Math.max(0, run.finishedAt - run.startedAt) } : {}),
     });
-    this.arm_ttl_if_ephemeral(run);
+    this.arm_idle_dispose_ttl(run);
   }
 
   private async create_agent_for_run(run: ManagedRun): Promise<HostAgentHandle> {
@@ -853,7 +898,7 @@ export class SwarmManager {
     if (run.input.ephemeral && typeof this.ctx.agents.createFromData === "function" && sessionDataSvc) {
       const memoryData = new MemorySessionData(run.sessionId, sessionDataSvc as never, {
         ...(run.input.cwd !== undefined ? { cwd: run.input.cwd } : {}),
-        origin: "subagent",
+        origin: "side",
       });
       return this.ctx.agents.createFromData(memoryData, {
         mode: "create",
@@ -867,7 +912,7 @@ export class SwarmManager {
       sessionId: run.sessionId,
       meta: {
         ...(run.input.cwd !== undefined ? { cwd: run.input.cwd } : {}),
-        ...(!run.input.visible ? { origin: "subagent" as const } : {}),
+        ...(!run.input.visible ? { origin: "side" as const } : {}),
       },
       agentOptions,
       signal: run.controller.signal,
@@ -1078,6 +1123,7 @@ export class SwarmManager {
       const handle = run.handle;
       run.handle = undefined;
       run.disposed = true;
+      this.prune_disposed_history();
       if (handle) {
         await handle.dispose().catch(() => {});
       }
@@ -1097,7 +1143,7 @@ export class SwarmManager {
       steps: run.steps,
       ...(run.usage !== undefined ? { usage: run.usage } : {}),
     });
-    this.arm_ttl_if_ephemeral(run);
+    this.arm_idle_dispose_ttl(run);
   }
 
   private mark_cancelled(run: ManagedRun, reason: string): void {
@@ -1112,7 +1158,7 @@ export class SwarmManager {
       steps: run.steps,
       ...(run.usage !== undefined ? { usage: run.usage } : {}),
     });
-    this.arm_ttl_if_ephemeral(run);
+    this.arm_idle_dispose_ttl(run);
   }
 
   private arm_run_timeout(run: ManagedRun): void {
@@ -1130,8 +1176,8 @@ export class SwarmManager {
     }
   }
 
-  private arm_ttl_if_ephemeral(run: ManagedRun): void {
-    if (!run.input.ephemeral || this.ephemeralTtlMs <= 0 || run.disposed) return;
+  private arm_idle_dispose_ttl(run: ManagedRun): void {
+    if (this.ephemeralTtlMs <= 0 || run.disposed) return;
     this.clear_ttl_timer(run);
     run.ttlTimer = setTimeout(() => {
       void this.dispose_single_run(run);

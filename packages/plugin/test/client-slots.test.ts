@@ -223,6 +223,9 @@ describe("dsh-swarm client slot contract", () => {
       expect(entry).toBeDefined();
       expect(entry?.panelLabel?.length ?? 0).toBeGreaterThan(0);
       expect(entry?.openObservatory?.length ?? 0).toBeGreaterThan(0);
+      for (const key of ["openSession", "clearHistory", "ephemeralDisposedHint", "persistedTag"] as const) {
+        expect(entry?.[key]?.length ?? 0).toBeGreaterThan(0);
+      }
     }
     expect(dictionary?.zh?.panelLabel).not.toBe(dictionary?.en?.panelLabel);
     expect(dictionary?.zh?.openObservatory).not.toBe(dictionary?.en?.openObservatory);

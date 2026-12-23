@@ -50,7 +50,7 @@ flowchart LR
 ```
 
 ### 双运行模式（解决故障隔离问题）
-- **默认模式（共享常驻 Host）**：MCP 连向桌面端常驻 BSH Host 暴露的 `~/.dsh/swarm.sock`（可配），零冷启、共享配置与模型目录，需要时甚至可以把关键任务设为持久化以便在 BSH UI 里围观。
+- **默认模式（共享常驻 Host）**：MCP 连向桌面端常驻 BSH Host 暴露的 `~/.dsh/swarm.sock`（可配），零冷启、共享配置与模型目录；任务默认落盘但以 `origin: 'side'` 隐藏于桌面侧边栏，可随时在 Swarm Observatory 一键跳转原生 BSH 会话复盘（显式 `visible: true` 才会出现在 BSH 抽屉列表里）。
 - **隔离模式（独立无头 Host）**：当你正在开发/重启 BSH 本体，或要跑高风险大批量任务时，通过环境变量 `DSH_SWARM_SOCKET` 指向另一个独立无头 `dsh` 进程挂载的同款插件。**协议与 MCP 代码零改动。**
 
 ---
@@ -94,9 +94,10 @@ flowchart LR
    - 投递输入时强制使用 `source: { kind: 'dsh-swarm' }`（而非 `'user'`）：经核实 `dsh-session-title` 仅对 `source.kind === 'user'` 触发自动标题生成，可**彻底避免 20 个集群任务意外触发 20 次后台标题 LLM 请求**。
    - `system` 自定义提示词默认通过 `agentCtx.systemPrompt.section({ name: 'swarm:instructions', complete: true, ... })` 独占注入（省略时使用极简默认提示词，且存在 `schema` 时自动合并 `structured_output` 指令，避免被 `complete: true` 遮蔽或混入桌面端长 persona）。
    - `maxSteps`（按 `profile` 分级默认：`none` 12 / `readonly` 24 / `workspace` 40，上限 200）：通过 `agent/pre-step` 钩子强制封顶，既留足多文件读写/排查步数，也避免开源模型陷入工具死循环；`timeoutMs` 到点自动 `agent.cancel(...)`。
-5. **双通道生命周期（真正零落盘 vs 可围观持久化）**
-   - **默认 `ephemeral: true`（纯内存零落盘）**：通过 `ctx.agents.createFromData(memoryData, { mode: 'create', agentOptions, setup })` 绕过 `session-persistence-jsonl`——零磁盘 I/O、零 `flock` 原生文件锁、完全不进入桌面侧边栏；终态后保留精简结果供读取，超过空闲 TTL（例如 10 分钟）或调用 `POST /dispose` 后立即 `handle.dispose()` 彻底回收。
-   - **按需 `persist: true`（落盘持久化）**：走 `ctx.agents.create({ sessionId, meta: { cwd, origin: visible ? undefined : 'subagent' }, ... })`——默认 `origin: 'subagent'` 落盘可查但不刷爆桌面顶层侧边栏；显式传 `visible: true` 时省去 `origin`，即可直接在 BSH 桌面 UI 侧边栏里实时围观。
+5. **双通道生命周期（默认落盘可复盘 vs 按需纯内存零落盘）**
+   - **默认 `ephemeral: false`（落盘持久化，随时可复盘）**：走 `ctx.agents.create({ sessionId, meta: { cwd, origin: visible ? undefined : 'side' }, ... })`——默认 `origin: 'side'`，会话完整落盘但被桌面侧边栏的列表/搜索过滤（不污染人类会话列表）；任何时刻都能在 Swarm Observatory 看板里一键跳转到原生 BSH 会话复盘完整轨迹。仅当显式传 `visible: true` 时才省去 `origin`，直接在 BSH 桌面 UI 侧边栏里实时围观。
+   - **按需 `ephemeral: true`（纯内存零落盘）**：通过 `ctx.agents.createFromData(memoryData, { mode: 'create', agentOptions, setup })` 绕过 `session-persistence-jsonl`——零磁盘 I/O、零 `flock` 原生文件锁、同样以 `origin: 'side'` 标记 header 不进入桌面侧边栏；终态后保留精简结果供读取，超过空闲 TTL（例如 10 分钟）或调用 `POST /dispose` 后立即 `handle.dispose()` 彻底回收，释放后看板提示该会话无法再跳转。
+   - **历史清理**：已释放（disposed）的 run 会短暂保留在看板历史里，可调用 `POST /api/dsh-swarm/admin/clear-history`（或看板「清空已释放历史」按钮）一并移除已释放 run 与随之变空的 batch；已落盘的会话文件不会被删除。
 
 ---
 
@@ -112,7 +113,7 @@ flowchart LR
 |---|---|---|
 | `GET /health` | 存活与负载探测 | 返回进程 PID、内存 RSS、活跃 run 数、各车道当前排队/占用数 |
 | `GET /models` | 列出可用路由 | 直接读取 BSH 当前可用的 provider / model 目录（含 Responses 路由） |
-| `POST /runs` | 启动单个 run | 传 `provider`, `model`, `prompt`, `system?`, `profile?`, `allowTools?`, `schema?`, `cwd?`, `maxSteps?`, `timeoutMs?`, `ephemeral?`, `visible?` |
+| `POST /runs` | 启动单个 run | 传 `provider`, `model`, `prompt`, `system?`, `profile?`, `allowTools?`, `schema?`, `cwd?`, `maxSteps?`, `timeoutMs?`, `ephemeral?`, `visible?`；`ephemeral` 默认 `false`（落盘、`origin: 'side'` 可复盘），`visible: true` 才进桌面侧边栏 |
 | `POST /batches` | 批量启动一组 run | 一次提交多个任务，支持 `batchConcurrency` 控制同时起跑数量，返回 `batchId` 和各 `runId` |
 | `POST /wait` | 游标阻塞等待 | 传 `{ ids, batchId?, mode: 'any' \| 'all', after?, wakeOn?, timeoutMs? }`，任一或全部到达目标状态立即唤醒 |
 | `POST /runs/:id/send` | 追加多轮消息 | 对尚未 dispose 的 run 追加 `followup` / `steer` |
