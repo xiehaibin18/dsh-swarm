@@ -35,7 +35,7 @@ The `dsh_swarm` MCP server connects to the local `dsh-swarm-plugin` inside the r
          model: "deepseek-flash",
          profile: "readonly", // "none" (default) | "readonly" | "workspace"
          cwd: "/abs/path/to/repo",
-         maxSteps: 10,
+         maxSteps: 24, // optional; defaults by profile: none=12, readonly=24, workspace=40 (max 200)
          prompt: `Audit ${dir} and report findings via structured_output.`,
          schema: {
            type: "object",
@@ -53,9 +53,9 @@ The `dsh_swarm` MCP server connects to the local `dsh-swarm-plugin` inside the r
      ({ batchId: b.batchId, runIds: b.runIds });
    }
    ```
-   - **`profile: "none"`** (default): zero tools, minimal prompt (~350 input tokens), fastest and cheapest for pure reasoning, classification, or JSON extraction.
-   - **`profile: "readonly"`**: mounts the lean `swarm-native` preset (zero PTC subprocesses) and restricts to `read`, `read_image`, `grep`, `glob`.
-   - **`profile: "workspace"`**: adds `edit`, `write`, `apply_patch`, `bash` (sandboxed `workspace-write`, non-persistent). Always pass `cwd`.
+   - **`profile: "none"`** (default, default `maxSteps: 12`): zero tools, minimal prompt (~350 input tokens), fastest and cheapest for pure reasoning, classification, or JSON extraction.
+   - **`profile: "readonly"`** (default `maxSteps: 24`): mounts the lean `swarm-native` preset (zero PTC subprocesses) and restricts to `read`, `read_image`, `grep`, `glob`.
+   - **`profile: "workspace"`** (default `maxSteps: 40`, ceiling `200`): adds `edit`, `write`, `apply_patch`, `bash` (sandboxed `workspace-write`, non-persistent). Always pass `cwd`.
    - Use `allowTools: [...]` to fine-tune the whitelist. Use `ephemeral: false, visible: true` only when you intentionally want a persisted run visible in the BSH desktop sidebar.
 
 3. **Wait outside `js` with `wait_for_event`**:

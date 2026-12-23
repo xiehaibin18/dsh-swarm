@@ -5,6 +5,13 @@ export const DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock";
 export const TOOL_PROFILES = ["none", "readonly", "workspace"] as const;
 export type ToolProfile = (typeof TOOL_PROFILES)[number];
 
+export const DEFAULT_MAX_STEPS_BY_PROFILE: Record<ToolProfile, number> = {
+  none: 12,
+  readonly: 24,
+  workspace: 40,
+};
+export const MAX_STEPS_LIMIT = 200;
+
 export const LANE_NAMES = ["llm", "io-light", "search", "exec-heavy"] as const;
 export type LaneName = (typeof LANE_NAMES)[number];
 
@@ -39,11 +46,14 @@ export const create_run_input = z.object({
   allowTools: z.array(z.string().min(1)).optional(),
   schema: json_schema_object.optional(),
   cwd: z.string().min(1).optional(),
-  maxSteps: z.number().int().min(1).max(100).default(12),
+  maxSteps: z.number().int().min(1).max(MAX_STEPS_LIMIT).optional(),
   timeoutMs: z.number().int().min(1_000).max(1_800_000).default(300_000),
   ephemeral: z.boolean().default(true),
   visible: z.boolean().default(false),
-});
+}).transform((input) => ({
+  ...input,
+  maxSteps: input.maxSteps ?? DEFAULT_MAX_STEPS_BY_PROFILE[input.profile],
+}));
 export type CreateRunInput = z.input<typeof create_run_input>;
 export type ParsedCreateRunInput = z.output<typeof create_run_input>;
 

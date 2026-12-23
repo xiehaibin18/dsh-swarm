@@ -2,6 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  create_run_input,
+  DEFAULT_MAX_STEPS_BY_PROFILE,
+  MAX_STEPS_LIMIT,
+} from "@herbin/dsh-swarm-protocol";
 import { SwarmClient } from "../../mcp/src/client.ts";
 import { open_swarm_repl } from "../../mcp/src/repl.ts";
 import type {
@@ -600,5 +605,19 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
       w.runs.map(r => r.text).sort();
     `);
     expect(aggregated).toEqual(["ALPHA", "BETA", "GAMMA"]);
+  });
+
+  test("resolves profile-aware maxSteps defaults and enforces ceiling", () => {
+    expect(create_run_input.parse({ prompt: "pure" }).maxSteps).toBe(DEFAULT_MAX_STEPS_BY_PROFILE.none);
+    expect(create_run_input.parse({ prompt: "audit", profile: "readonly" }).maxSteps).toBe(
+      DEFAULT_MAX_STEPS_BY_PROFILE.readonly,
+    );
+    expect(create_run_input.parse({ prompt: "edit", profile: "workspace" }).maxSteps).toBe(
+      DEFAULT_MAX_STEPS_BY_PROFILE.workspace,
+    );
+    expect(create_run_input.parse({ prompt: "deep", profile: "workspace", maxSteps: MAX_STEPS_LIMIT }).maxSteps).toBe(
+      MAX_STEPS_LIMIT,
+    );
+    expect(() => create_run_input.parse({ prompt: "too-high", maxSteps: MAX_STEPS_LIMIT + 1 })).toThrow();
   });
 });

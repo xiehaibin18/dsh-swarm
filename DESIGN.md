@@ -93,7 +93,7 @@ flowchart LR
 4. **零副作用消息来源与防失控护栏**
    - 投递输入时强制使用 `source: { kind: 'dsh-swarm' }`（而非 `'user'`）：经核实 `dsh-session-title` 仅对 `source.kind === 'user'` 触发自动标题生成，可**彻底避免 20 个集群任务意外触发 20 次后台标题 LLM 请求**。
    - `system` 自定义提示词默认通过 `agentCtx.systemPrompt.section({ name: 'swarm:instructions', complete: true, ... })` 独占注入（省略时使用极简默认提示词，且存在 `schema` 时自动合并 `structured_output` 指令，避免被 `complete: true` 遮蔽或混入桌面端长 persona）。
-   - `maxSteps`（默认 `12`）：通过 `agent/pre-step` 或 `agent/turn-stopping` 钩子强制封顶，避免开源模型陷入工具死循环；`timeoutMs` 到点自动 `agent.cancel(...)`。
+   - `maxSteps`（按 `profile` 分级默认：`none` 12 / `readonly` 24 / `workspace` 40，上限 200）：通过 `agent/pre-step` 钩子强制封顶，既留足多文件读写/排查步数，也避免开源模型陷入工具死循环；`timeoutMs` 到点自动 `agent.cancel(...)`。
 5. **双通道生命周期（真正零落盘 vs 可围观持久化）**
    - **默认 `ephemeral: true`（纯内存零落盘）**：通过 `ctx.agents.createFromData(memoryData, { mode: 'create', agentOptions, setup })` 绕过 `session-persistence-jsonl`——零磁盘 I/O、零 `flock` 原生文件锁、完全不进入桌面侧边栏；终态后保留精简结果供读取，超过空闲 TTL（例如 10 分钟）或调用 `POST /dispose` 后立即 `handle.dispose()` 彻底回收。
    - **按需 `persist: true`（落盘持久化）**：走 `ctx.agents.create({ sessionId, meta: { cwd, origin: visible ? undefined : 'subagent' }, ... })`——默认 `origin: 'subagent'` 落盘可查但不刷爆桌面顶层侧边栏；显式传 `visible: true` 时省去 `origin`，即可直接在 BSH 桌面 UI 侧边栏里实时围观。

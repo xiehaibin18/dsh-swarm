@@ -19,10 +19,19 @@ window.__ModuleLoader__.load({
     const MCP_ENTRY = '/Users/herbin/Develop/dsh-swarm/packages/mcp/src/index.ts';
     const POLL_ACTIVE_MS = 2500;
     const POLL_IDLE_MS = 8000;
+    /** The left-sidebar global panel id shared by the main panel, its icon, and its badge. */
+    const PANEL_ID = 'dsh-swarm';
+    /** Background badge poll cadence: fast while runs are active, slow while idle. */
+    const BG_POLL_ACTIVE_MS = 4000;
+    const BG_POLL_IDLE_MS = 10000;
 
     const DICT = {
       zh: {
         title: 'Swarm 智能体集群',
+        panelLabel: 'Swarm 看板',
+        openObservatory: '打开 Swarm 独立看板',
+        settingsHint: 'Swarm 监控面板已作为独立入口接入左侧导航栏，可在左侧栏直接固定或从「更多」菜单打开。',
+        activeCountAria: '{count} 个活跃任务',
         subtitle: '实时观测并调控当前宿主中的智能体集群：车道限流、批次进度、独立任务与应急操作。',
         loading: '正在读取集群状态…',
         refresh: '刷新',
@@ -119,6 +128,10 @@ window.__ModuleLoader__.load({
       },
       en: {
         title: 'Swarm Observatory',
+        panelLabel: 'Swarm',
+        openObservatory: 'Open Swarm Observatory',
+        settingsHint: 'Swarm Observatory is available as a dedicated global panel in the left sidebar (pin or unpin it anytime from the More menu).',
+        activeCountAria: '{count} active runs',
         subtitle: 'Observe and steer the live agent swarm in this host: lane throttling, batch progress, standalone runs, and emergency controls.',
         loading: 'Loading swarm status…',
         refresh: 'Refresh',
@@ -289,6 +302,180 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // ---------------------------------------------------------------------
+    // Shared status store: one `/admin/status` snapshot read by the main
+    // panel, the sidebar trailing badge, and the plugin settings card, so the
+    // badge follows the panel without issuing a request of its own.
+    // ---------------------------------------------------------------------
+    function createStatusStore() {
+      let snapshot = { status: null, error: null };
+      const listeners = new Set();
+      let retained = 0;
+      let bgTimer = null;
+      let bgInFlight = false;
+      let primaryActive = false;
+
+      const emit = () => {
+        for (const listener of Array.from(listeners)) {
+          try {
+            listener();
+          } catch (_err) {
+            // One broken subscriber must not keep the others from updating.
+          }
+        }
+      };
+
+      const getSnapshot = () => snapshot;
+
+      const subscribe = (listener) => {
+        if (typeof listener !== 'function') return () => {};
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      };
+
+      /**
+       * Publish the latest status. Passing `undefined` keeps the previous
+       * status, so a failed read reports only its error.
+       */
+      const setStatus = (data, err) => {
+        const nextStatus = data === undefined ? snapshot.status : data;
+        const nextError = err === undefined || err === null
+          ? null
+          : String(typeof err === 'string' ? err : errorMessage(err));
+        if (snapshot.status === nextStatus && snapshot.error === nextError) return;
+        snapshot = { status: nextStatus, error: nextError };
+        emit();
+      };
+
+      const fetchNow = async () => {
+        if (bgInFlight) return;
+        bgInFlight = true;
+        try {
+          const data = await apiFetch(ADMIN_STATUS, { method: 'GET' });
+          setStatus(data, null);
+        } catch (err) {
+          setStatus(undefined, errorMessage(err) || 'status request failed');
+        } finally {
+          bgInFlight = false;
+        }
+      };
+
+      const isHidden = () => typeof document !== 'undefined' && document.hidden === true;
+
+      const backgroundDelay = () => {
+        const status = snapshot.status;
+        const activeRuns = status && Number.isFinite(status.activeRuns) ? status.activeRuns : 0;
+        return activeRuns > 0 ? BG_POLL_ACTIVE_MS : BG_POLL_IDLE_MS;
+      };
+
+      const scheduleBackgroundTick = () => {
+        if (bgTimer !== null || retained <= 0 || primaryActive) return;
+        bgTimer = setTimeout(backgroundTick, backgroundDelay());
+      };
+
+      function backgroundTick() {
+        bgTimer = null;
+        if (retained <= 0 || primaryActive) return;
+        if (!isHidden()) void fetchNow();
+        scheduleBackgroundTick();
+      }
+
+      /**
+       * Hold the badge's background poll open while at least one caller retains
+       * it. The poll only runs while no primary view is fetching on its own.
+       */
+      const retainBackground = () => {
+        retained += 1;
+        if (retained === 1) {
+          if (!primaryActive && !isHidden() && snapshot.status === null) void fetchNow();
+          scheduleBackgroundTick();
+        }
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          retained = Math.max(0, retained - 1);
+          if (retained === 0 && bgTimer !== null) {
+            clearTimeout(bgTimer);
+            bgTimer = null;
+          }
+        };
+      };
+
+      /**
+       * Announce a mounted, self-polling primary view (the main panel or the
+       * observatory page). While active the background poll stands down, so the
+       * badge never issues a second `/admin/status` request.
+       */
+      const setPrimaryActive = (active) => {
+        const next = Boolean(active);
+        if (primaryActive === next) return;
+        primaryActive = next;
+        if (primaryActive) {
+          if (bgTimer !== null) {
+            clearTimeout(bgTimer);
+            bgTimer = null;
+          }
+        } else {
+          scheduleBackgroundTick();
+        }
+      };
+
+      return { getSnapshot, subscribe, setStatus, fetchNow, retainBackground, setPrimaryActive };
+    }
+
+    const statusStore = createStatusStore();
+
+    function useStatusSnapshot() {
+      const [snapshot, setSnapshot] = React.useState(() => statusStore.getSnapshot());
+      React.useEffect(() => {
+        setSnapshot(statusStore.getSnapshot());
+        return statusStore.subscribe(() => setSnapshot(statusStore.getSnapshot()));
+      }, []);
+      return snapshot;
+    }
+
+    function useCopyState(t, onError) {
+      const [copiedKey, setCopiedKey] = React.useState(null);
+      const timer = React.useRef(null);
+      React.useEffect(() => () => {
+        if (timer.current) clearTimeout(timer.current);
+      }, []);
+      const copy = React.useCallback(async (key, text) => {
+        try {
+          await navigator.clipboard.writeText(text);
+          setCopiedKey(key);
+          if (timer.current) clearTimeout(timer.current);
+          timer.current = setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
+        } catch (err) {
+          if (typeof onError === 'function') onError(`${t('copyFailed')}${errorMessage(err)}`);
+        }
+      }, [t, onError]);
+      return [copiedKey, copy];
+    }
+
+    function McpSetupSection({ t, socketPath, copied, onCopy }) {
+      const mcpJson = buildMcpJson(socketPath);
+      return h(
+        'section',
+        { style: styles.card },
+        h(
+          'div',
+          { style: styles.row },
+          h('h4', { style: styles.sectionTitle }, t('mcpTitle')),
+          h(
+            'button',
+            { type: 'button', style: styles.btnSecondary, onClick: () => onCopy(mcpJson) },
+            copied ? t('copied') : t('copyMcpJson'),
+          ),
+        ),
+        h('div', { style: styles.muted }, t('mcpHint')),
+        h('pre', { style: styles.codeBox, 'aria-label': t('mcpTitle') }, mcpJson),
+      );
+    }
+
     function statusInfo(t, status) {
       if (status === 'running') return { tone: 'info', label: t('statusRunning') };
       if (status === 'completed') return { tone: 'ok', label: t('statusCompleted') };
@@ -372,7 +559,232 @@ window.__ModuleLoader__.load({
       btnPrimary: { padding: '6px 12px', borderRadius: '6px', border: '1px solid transparent', background: 'var(--accent, #2563eb)', color: '#ffffff', cursor: 'pointer', fontSize: '12px', fontWeight: 500 },
       btnSecondary: { padding: '5px 10px', borderRadius: '6px', border: '1px solid var(--border-subtle, rgba(128,128,128,0.35))', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '12px' },
       btnDanger: { padding: '5px 10px', borderRadius: '6px', border: '1px solid rgba(239, 68, 68, 0.45)', background: 'rgba(239, 68, 68, 0.08)', color: '#ef4444', cursor: 'pointer', fontSize: '12px' },
+      settingsRoot: { display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '13px', lineHeight: 1.5 },
+      mainShell: {
+        width: '100%',
+        height: '100%',
+        minWidth: 0,
+        minHeight: 0,
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+        color: 'var(--dsw-alias-label-primary, inherit)',
+        background: 'var(--dsw-alias-bg-base, transparent)',
+      },
+      mainViewport: { flex: 1, minHeight: 0, overflow: 'auto', scrollbarGutter: 'stable' },
+      mainColumn: { maxWidth: '960px', margin: '0 auto', padding: '0 clamp(20px, 4vw, 48px) 48px', boxSizing: 'border-box' },
+      mainHeader: { display: 'flex', flexDirection: 'column', gap: '6px', paddingBottom: '16px' },
+      mainTitle: { fontSize: '20px', lineHeight: '28px', fontWeight: 500, margin: 0 },
+      mainSubtitle: { margin: 0, fontSize: '13px', lineHeight: 1.5, opacity: 0.72 },
     };
+
+    // ---------------------------------------------------------------------
+    // Left-sidebar global panel contributions.
+    // ---------------------------------------------------------------------
+
+    /**
+     * Decorative sidebar glyph: a direct `<svg>` element, with no wrapper, so
+     * the row's glyph slot keeps it on the label baseline like every official
+     * panel icon.
+     */
+    function SwarmPanelIcon({ size }) {
+      const edge = size || 16;
+      return h(
+        'svg',
+        {
+          xmlns: 'http://www.w3.org/2000/svg',
+          viewBox: '0 0 24 24',
+          width: edge,
+          height: edge,
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.7,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          style: { display: 'block', flexShrink: 0 },
+        },
+        h('path', { d: 'M12 2.8 19.97 7.4 19.97 16.6 12 21.2 4.03 16.6 4.03 7.4Z' }),
+        h('path', { d: 'M12 12 12 6.4M12 12 7.2 15.2M12 12 16.8 15.2', strokeWidth: 1.3 }),
+        h('circle', { cx: 12, cy: 12, r: 1.9, fill: 'currentColor', stroke: 'none' }),
+        h('circle', { cx: 12, cy: 6.4, r: 1.5, fill: 'currentColor', stroke: 'none' }),
+        h('circle', { cx: 7.2, cy: 15.2, r: 1.5, fill: 'currentColor', stroke: 'none' }),
+        h('circle', { cx: 16.8, cy: 15.2, r: 1.5, fill: 'currentColor', stroke: 'none' }),
+      );
+    }
+
+    const trailingStyles = {
+      pill: (active) => ({
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '1px 6px',
+        borderRadius: '999px',
+        fontSize: '11px',
+        fontWeight: 600,
+        lineHeight: '16px',
+        fontVariantNumeric: 'tabular-nums',
+        background: active ? 'rgba(59,130,246,0.22)' : 'rgba(59,130,246,0.16)',
+        color: '#3b82f6',
+      }),
+      corner: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        minWidth: '14px',
+        height: '14px',
+        padding: '0 3px',
+        borderRadius: '999px',
+        fontSize: '10px',
+        fontWeight: 600,
+        lineHeight: '14px',
+        textAlign: 'center',
+        background: '#3b82f6',
+        color: '#ffffff',
+        boxSizing: 'border-box',
+      },
+    };
+
+    /**
+     * Non-interactive active-run count at the end of the panel's nav row. It
+     * subscribes to the shared status store and keeps the badge's background
+     * poll alive while mounted (the poll pauses whenever the main panel polls).
+     */
+    function SwarmPanelTrailing({ wide, active, t }) {
+      React.useEffect(() => statusStore.retainBackground(), []);
+      const snapshot = useStatusSnapshot();
+      const status = snapshot.status;
+      const activeRuns = status && Number.isFinite(status.activeRuns) ? status.activeRuns : 0;
+      if (activeRuns <= 0) return null;
+      const text = activeRuns > 99 ? '99+' : String(activeRuns);
+      const label = typeof t === 'function' ? t('activeCountAria', { count: activeRuns }) : `${activeRuns} active runs`;
+      return h(
+        'span',
+        {
+          'data-dsh-swarm-badge': wide ? 'pill' : 'corner',
+          title: label,
+          style: wide ? trailingStyles.pill(active) : trailingStyles.corner,
+        },
+        text,
+      );
+    }
+
+    /** Full-page Observatory panel: the shell official global panels use. */
+    function SwarmMainPanel({ t }) {
+      const isDarwin = typeof document !== 'undefined'
+        && document.documentElement
+        && document.documentElement.getAttribute('data-platform') === 'darwin';
+      return h(
+        'div',
+        { style: styles.mainShell, 'data-dsh-swarm-panel': '' },
+        h(
+          'div',
+          { style: styles.mainViewport },
+          h(
+            'div',
+            { style: styles.mainColumn },
+            h(
+              'header',
+              {
+                'data-window-drag': '',
+                style: {
+                  ...styles.mainHeader,
+                  paddingTop: isDarwin ? 'calc(28px + var(--dsh-frame-top-clearance, 0px))' : '28px',
+                },
+              },
+              h('h1', { style: styles.mainTitle }, t('title')),
+            ),
+            h(SwarmObservatoryPage, { t, standalone: true }),
+          ),
+        ),
+      );
+    }
+
+    /**
+     * Entry in the Plugins page for this bundle: a compact summary that opens
+     * the dedicated panel, falling back to the full inline body when no shell
+     * layout can select panels.
+     */
+    function SwarmPluginSettingsCard({ t, openPanel }) {
+      if (typeof openPanel !== 'function') return h(SwarmObservatoryPage, { t });
+      return h(SwarmPluginSettingsSummary, { t, openPanel });
+    }
+
+    function SwarmPluginSettingsSummary({ t, openPanel }) {
+      const snapshot = useStatusSnapshot();
+      const [refreshing, setRefreshing] = React.useState(false);
+      const [copyError, setCopyError] = React.useState(null);
+      const [copiedKey, copyText] = useCopyState(t, setCopyError);
+      const status = snapshot.status;
+      const error = snapshot.error;
+      const activeRuns = status && Number.isFinite(status.activeRuns) ? status.activeRuns : 0;
+      const trackedRuns = status && Number.isFinite(status.trackedRuns) ? status.trackedRuns : 0;
+      const trackedBatches = status && Number.isFinite(status.trackedBatches) ? status.trackedBatches : 0;
+
+      React.useEffect(() => {
+        void statusStore.fetchNow();
+      }, []);
+
+      const refresh = async () => {
+        setRefreshing(true);
+        try {
+          await statusStore.fetchNow();
+        } finally {
+          setRefreshing(false);
+        }
+      };
+
+      return h(
+        'div',
+        { style: styles.settingsRoot, 'data-dsh-swarm-settings': '' },
+        h(
+          'section',
+          { style: styles.card },
+          h(
+            'div',
+            { style: styles.row },
+            h(
+              'div',
+              { style: styles.inline },
+              h('h4', { style: styles.sectionTitle }, t('title')),
+              status && h(
+                'span',
+                { style: styles.badge(status.listening ? 'ok' : 'err'), role: 'status' },
+                status.listening ? t('statusListening') : t('statusStopped'),
+              ),
+            ),
+            h(
+              'button',
+              { type: 'button', style: styles.btnPrimary, onClick: () => openPanel() },
+              t('openObservatory'),
+            ),
+          ),
+          h('div', { style: styles.muted }, t('settingsHint')),
+          error && h('div', { role: 'alert', style: styles.errorBanner }, `${t('errorPrefix')}${error}`),
+          copyError && h('div', { role: 'alert', style: styles.errorBanner }, copyError),
+          h(
+            'div',
+            { style: styles.inline },
+            h('span', { style: styles.monoInline }, status && status.socketPath ? status.socketPath : '—'),
+            h('span', { style: styles.muted }, `${t('statPid')} ${status && Number.isFinite(status.pid) ? status.pid : '—'}`),
+            h('span', { style: styles.muted }, `${t('statActive')} ${formatNumber(activeRuns)}`),
+            h('span', { style: styles.muted }, t('trackedValue', { runs: trackedRuns, batches: trackedBatches })),
+            h('span', { style: styles.spacer }),
+            h(
+              'button',
+              { type: 'button', style: styles.btnSecondary, disabled: refreshing, onClick: () => void refresh() },
+              refreshing ? t('refreshing') : t('refresh'),
+            ),
+          ),
+        ),
+        h(McpSetupSection, {
+          t,
+          socketPath: status && status.socketPath,
+          copied: copiedKey === 'mcp',
+          onCopy: (json) => void copyText('mcp', json),
+        }),
+      );
+    }
 
     function StatBox({ label, value, hint }) {
       return h(
@@ -575,7 +987,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function SwarmObservatoryPage({ t }) {
+    function SwarmObservatoryPage({ t, standalone: standaloneShell }) {
       const [status, setStatus] = React.useState(null);
       const [loading, setLoading] = React.useState(true);
       const [busy, setBusy] = React.useState(false);
@@ -597,11 +1009,18 @@ window.__ModuleLoader__.load({
           const data = await apiFetch(ADMIN_STATUS, { method: 'GET' });
           setStatus(data);
           setError(null);
+          statusStore.setStatus(data, null);
         } catch (err) {
           setError(errorMessage(err));
+          statusStore.setStatus(undefined, errorMessage(err));
         } finally {
           if (!silent) setLoading(false);
         }
+      }, []);
+
+      React.useEffect(() => {
+        statusStore.setPrimaryActive(true);
+        return () => statusStore.setPrimaryActive(false);
       }, []);
 
       React.useEffect(() => {
@@ -687,7 +1106,10 @@ window.__ModuleLoader__.load({
         }
         const res = await postAdmin(ADMIN_LANES, body);
         if (!res) return;
-        if (res.lanes) setStatus((prev) => (prev ? { ...prev, lanes: res.lanes } : prev));
+        if (res.lanes) {
+          setStatus((prev) => (prev ? { ...prev, lanes: res.lanes } : prev));
+          statusStore.setStatus(status ? { ...status, lanes: res.lanes } : status, null);
+        }
         setLaneDraft({});
         flashNotice(t('lanesSaved'));
       };
@@ -706,15 +1128,19 @@ window.__ModuleLoader__.load({
         setCollapsed((prev) => ({ ...prev, [batchId]: !prev[batchId] }));
       };
 
+      // Inside the global panel the shell header already carries the title and
+      // the surrounding padding, so the page drops both of its own.
+      const pageRoot = standaloneShell ? { ...styles.root, padding: 0 } : styles.root;
+
       if (loading && !status) {
-        return h('div', { style: styles.root }, h('span', { style: styles.muted }, t('loading')));
+        return h('div', { style: pageRoot }, h('span', { style: styles.muted }, t('loading')));
       }
 
       if (!status) {
         return h(
           'div',
-          { style: styles.root },
-          h('h3', { style: styles.title }, t('title')),
+          { style: pageRoot },
+          !standaloneShell && h('h3', { style: styles.title }, t('title')),
           h('div', { role: 'alert', style: styles.errorBanner }, `${t('errorPrefix')}${error || t('unknownError')}`),
           h(
             'div',
@@ -736,7 +1162,7 @@ window.__ModuleLoader__.load({
 
       return h(
         'div',
-        { style: styles.root, 'data-dsh-swarm-observatory': '', 'aria-busy': busy ? 'true' : 'false' },
+        { style: pageRoot, 'data-dsh-swarm-observatory': '', 'aria-busy': busy ? 'true' : 'false' },
         error && h('div', { role: 'alert', style: styles.errorBanner }, `${t('errorPrefix')}${error}`),
         notice && h('div', { role: 'status', 'aria-live': 'polite', style: styles.noticeBanner }, notice),
 
@@ -750,7 +1176,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { style: styles.inline },
-              h('h3', { style: styles.title }, t('title')),
+              !standaloneShell && h('h3', { style: styles.title }, t('title')),
               h(
                 'span',
                 { style: styles.badge(status.listening ? 'ok' : 'err'), role: 'status' },
@@ -967,6 +1393,54 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register('dshSwarm', DICT));
+        const tBound = ctx.locale.bind ? ctx.locale.bind('dshSwarm') : (key) => DICT.zh[key] || key;
+        const resolveOpenPanel = () => {
+          const layout = ctx.get ? ctx.get('layout') : ctx.layout;
+          if (layout && typeof layout.selectPanel === 'function') {
+            return () => layout.selectPanel(PANEL_ID);
+          }
+          return null;
+        };
+
+        // 1. The full-height global main panel.
+        ctx.slots.inject('main', () =>
+          ctx.slots.register(
+            {
+              name: 'main',
+              key: PANEL_ID,
+              locale: 'dshSwarm',
+            },
+            ({ t }) => h(SwarmMainPanel, { t }),
+          ),
+        );
+
+        // 2. The left-sidebar global panel entry: glyph plus its accessible label.
+        ctx.slots.inject('sidebar.panellist', () =>
+          ctx.slots.register(
+            {
+              name: 'sidebar.panellist',
+              id: PANEL_ID,
+              order: 20,
+              locale: 'dshSwarm',
+              label: () => tBound('panelLabel'),
+            },
+            SwarmPanelIcon,
+          ),
+        );
+
+        // 3. The non-interactive active-run badge trailing that same nav row.
+        ctx.slots.inject('sidebar.panellist.trailing', () =>
+          ctx.slots.register(
+            {
+              name: 'sidebar.panellist.trailing',
+              id: PANEL_ID,
+              locale: 'dshSwarm',
+            },
+            ({ t, wide, active }) => h(SwarmPanelTrailing, { t, wide, active }),
+          ),
+        );
+
+        // 4. The Plugins page entry, which opens the dedicated panel.
         ctx.slots.inject('plugins.bundle.config', () =>
           ctx.slots.register(
             {
@@ -974,7 +1448,7 @@ window.__ModuleLoader__.load({
               key: 'dsh-swarm-plugin',
               locale: 'dshSwarm',
             },
-            ({ t }) => h(SwarmObservatoryPage, { t }),
+            ({ t }) => h(SwarmPluginSettingsCard, { t, openPanel: resolveOpenPanel() }),
           ),
         );
       },
