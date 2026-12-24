@@ -2,11 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  create_run_input,
-  DEFAULT_MAX_STEPS_BY_PROFILE,
-  MAX_STEPS_LIMIT,
-} from "@herbin/dsh-swarm-protocol";
+import { create_run_input } from "@herbin/dsh-swarm-protocol";
 import { SwarmClient } from "../../mcp/src/client.ts";
 import { open_swarm_repl } from "../../mcp/src/repl.ts";
 import type {
@@ -602,6 +598,20 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
 
     expect(wokeTimes).toBeGreaterThanOrEqual(1);
     expect(finalWait.runs.every((r) => r.status === "completed")).toBe(true);
+    for (const run of finalWait.runs) {
+      expect(run.steps).toBeGreaterThanOrEqual(1);
+      expect(run.maxSteps).toBeNull();
+      expect(run.timeoutMs).toBeNull();
+      expect(run.toolCalls).toBe(1);
+      expect(run.toolErrors).toBe(0);
+      expect(run.lastTool).toBe("grep");
+      expect(run.lastToolLane).toBe("search");
+      expect(run.waitingLane).toBeNull();
+      expect(run.waitingMs).toBeNull();
+      expect(typeof run.lastActivityAt).toBe("number");
+      expect(typeof run.elapsedMs).toBe("number");
+      expect(run.idleMs).toBeNull();
+    }
     // 6 agents ran in parallel, but grep lane capped concurrent rg calls to 2!
     expect(mockHost.toolConcurrency.peakGrep).toBeLessThanOrEqual(2);
     expect(mockHost.toolConcurrency.peakGrep).toBeGreaterThanOrEqual(1);
@@ -625,13 +635,24 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
       return { replyText: `turn${turnIndex}:${prompt}` };
     });
 
-    // 1. maxSteps enforcement
+    // 1. Optional maxSteps enforcement when explicitly set, and unlimited by default when omitted
     const capped = (await client.call_method("run", [
       { prompt: "loop-forever", profile: "readonly", maxSteps: 2 },
-    ])) as { status: string; error: string; steps: number };
+    ])) as { status: string; error: string; steps: number; maxSteps: number | null; toolCalls: number };
     expect(capped.status).toBe("failed");
     expect(capped.error).toContain("maxSteps");
     expect(capped.steps).toBeLessThanOrEqual(2);
+    expect(capped.maxSteps).toBe(2);
+    expect(capped.toolCalls).toBeGreaterThanOrEqual(1);
+
+    const uncapped = (await client.call_method("run", [
+      { prompt: "loop-forever", profile: "readonly" },
+    ])) as { status: string; steps: number; maxSteps: number | null; toolCalls: number; lastTool: string | null };
+    expect(uncapped.status).toBe("completed");
+    expect(uncapped.maxSteps).toBeNull();
+    expect(uncapped.steps).toBe(5);
+    expect(uncapped.toolCalls).toBe(5);
+    expect(uncapped.lastTool).toBe("read");
 
     // 2. Followup turn on non-disposed run
     const first = (await client.call_method("run", [{ prompt: "hello" }])) as { runId: string; text: string };
@@ -643,13 +664,34 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
     await client.call_method("dispose", [first.runId]);
     expect(mockHost.disposedCount).toBeGreaterThanOrEqual(1);
 
-    // 3. Cancel slow run
+    // 3. Inspect live timing on slow run, then cancel
     const slow = (await client.call_method("spawn", [{ prompt: "slow-task" }])) as { runId: string };
-    await delay(20);
+    await delay(25);
+    const slowMid = (await client.call_method("result", [slow.runId])) as {
+      status: string;
+      timeoutMs: number | null;
+      elapsedMs: number | null;
+      idleMs: number | null;
+      waitingLane: string | null;
+      waitingMs: number | null;
+    };
+    expect(slowMid.status).toBe("running");
+    expect(slowMid.timeoutMs).toBeNull();
+    expect(typeof slowMid.elapsedMs).toBe("number");
+    expect(slowMid.elapsedMs!).toBeGreaterThanOrEqual(10);
+    expect(typeof slowMid.idleMs).toBe("number");
+    expect(slowMid.waitingLane).toBeNull();
+    expect(slowMid.waitingMs).toBeNull();
+
     await client.call_method("cancel", [slow.runId, "stop now"]);
-    const slowAfter = (await client.call_method("result", [slow.runId])) as { status: string; error: string };
+    const slowAfter = (await client.call_method("result", [slow.runId])) as {
+      status: string;
+      error: string;
+      idleMs: number | null;
+    };
     expect(slowAfter.status).toBe("cancelled");
     expect(slowAfter.error).toBe("stop now");
+    expect(slowAfter.idleMs).toBeNull();
   });
 
   test("clear_disposed_history drops disposed runs and empty batches while retaining live history", async () => {
@@ -726,20 +768,28 @@ describe("dsh-swarm end-to-end (plugin UDS + client + QuickJS REPL)", () => {
     expect(aggregated).toEqual(["ALPHA", "BETA", "GAMMA"]);
   });
 
-  test("resolves profile-aware maxSteps defaults and enforces ceiling", () => {
+  test("leaves maxSteps and timeoutMs uncapped by default while honoring explicit overrides", () => {
     // Persisted by default (ephemeral opt-in stays false unless requested).
-    expect(create_run_input.parse({ prompt: "default-persist" }).ephemeral).toBe(false);
-    expect(create_run_input.parse({ prompt: "pure" }).maxSteps).toBe(DEFAULT_MAX_STEPS_BY_PROFILE.none);
-    expect(create_run_input.parse({ prompt: "audit", profile: "readonly" }).maxSteps).toBe(
-      DEFAULT_MAX_STEPS_BY_PROFILE.readonly,
-    );
-    expect(create_run_input.parse({ prompt: "edit", profile: "workspace" }).maxSteps).toBe(
-      DEFAULT_MAX_STEPS_BY_PROFILE.workspace,
-    );
-    expect(create_run_input.parse({ prompt: "deep", profile: "workspace", maxSteps: MAX_STEPS_LIMIT }).maxSteps).toBe(
-      MAX_STEPS_LIMIT,
-    );
-    expect(() => create_run_input.parse({ prompt: "too-high", maxSteps: MAX_STEPS_LIMIT + 1 })).toThrow();
+    const pure = create_run_input.parse({ prompt: "pure" });
+    const audit = create_run_input.parse({ prompt: "audit", profile: "readonly" });
+    const edit = create_run_input.parse({ prompt: "edit", profile: "workspace" });
+
+    expect(pure.ephemeral).toBe(false);
+    expect(pure.maxSteps).toBeUndefined();
+    expect(pure.timeoutMs).toBeUndefined();
+
+    expect(audit.maxSteps).toBeUndefined();
+    expect(audit.timeoutMs).toBeUndefined();
+
+    expect(edit.maxSteps).toBeUndefined();
+    expect(edit.timeoutMs).toBeUndefined();
+
+    expect(create_run_input.parse({ prompt: "explicit", profile: "workspace", maxSteps: 500 }).maxSteps).toBe(500);
+    expect(
+      create_run_input.parse({ prompt: "long", profile: "workspace", timeoutMs: 3_600_000 }).timeoutMs,
+    ).toBe(3_600_000);
+    expect(() => create_run_input.parse({ prompt: "non-positive", maxSteps: 0 })).toThrow();
+    expect(() => create_run_input.parse({ prompt: "too-short", timeoutMs: 999 })).toThrow();
   });
 });
 

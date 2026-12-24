@@ -5,13 +5,6 @@ export const DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock";
 export const TOOL_PROFILES = ["none", "readonly", "workspace"] as const;
 export type ToolProfile = (typeof TOOL_PROFILES)[number];
 
-export const DEFAULT_MAX_STEPS_BY_PROFILE: Record<ToolProfile, number> = {
-  none: 12,
-  readonly: 24,
-  workspace: 40,
-};
-export const MAX_STEPS_LIMIT = 200;
-
 export const LANE_NAMES = ["llm", "io-light", "search", "exec-heavy"] as const;
 export type LaneName = (typeof LANE_NAMES)[number];
 
@@ -46,14 +39,11 @@ export const create_run_input = z.object({
   allowTools: z.array(z.string().min(1)).optional(),
   schema: json_schema_object.optional(),
   cwd: z.string().min(1).optional(),
-  maxSteps: z.number().int().min(1).max(MAX_STEPS_LIMIT).optional(),
-  timeoutMs: z.number().int().min(1_000).max(1_800_000).default(300_000),
+  maxSteps: z.number().int().min(1).optional(),
+  timeoutMs: z.number().int().min(1_000).optional(),
   ephemeral: z.boolean().default(false),
   visible: z.boolean().default(false),
-}).transform((input) => ({
-  ...input,
-  maxSteps: input.maxSteps ?? DEFAULT_MAX_STEPS_BY_PROFILE[input.profile],
-}));
+});
 export type CreateRunInput = z.input<typeof create_run_input>;
 export type ParsedCreateRunInput = z.output<typeof create_run_input>;
 
@@ -141,9 +131,20 @@ export const run_snapshot_schema = z.object({
   ephemeral: z.boolean(),
   status: z.enum(RUN_STATUSES),
   steps: z.number().int().nonnegative(),
+  maxSteps: z.number().int().min(1).nullable(),
+  timeoutMs: z.number().int().min(1_000).nullable(),
+  toolCalls: z.number().int().nonnegative(),
+  toolErrors: z.number().int().nonnegative(),
+  lastTool: z.string().nullable(),
+  lastToolLane: z.enum(LANE_NAMES).nullable(),
+  waitingLane: z.enum(LANE_NAMES).nullable(),
+  waitingMs: z.number().int().nonnegative().nullable(),
   createdAt: z.number().int(),
   startedAt: z.number().int().nullable(),
+  lastActivityAt: z.number().int().nullable(),
   finishedAt: z.number().int().nullable(),
+  elapsedMs: z.number().int().nonnegative().nullable(),
+  idleMs: z.number().int().nonnegative().nullable(),
   text: z.string().nullable(),
   structured: z.unknown().optional(),
   usage: token_usage_schema.optional(),
@@ -258,8 +259,8 @@ export const repl_help: Record<ReplMethod, string> = {
   run: "run({ prompt, ... }) — Start one run and wait synchronously inside js (up to 35 s) for its final RunSnapshot; use spawn + wait_for_event for longer tasks.",
   batch: "batch(tasks, { concurrency?, label? }?) — Launch a bounded-concurrency batch of swarm runs and return BatchSnapshot with batchId and runIds.",
   wait: "wait({ batchId? | ids?, mode?: 'any'|'all', after?, wakeOn?, timeoutMs? }) — Short wait inside js (prefer standalone wait_for_event for long waits).",
-  result: "result(runId) — Fetch the current RunSnapshot (status, text, structured, usage, error) for one run.",
-  results: "results(batchId) — Fetch the current BatchSnapshot and all RunSnapshots for a batch.",
+  result: "result(runId) — Fetch the current RunSnapshot (status, steps, toolCalls, toolErrors, lastTool, waitingLane, waitingMs, elapsedMs, idleMs, text, structured, usage, error) for one run.",
+  results: "results(batchId) — Fetch the current BatchSnapshot and all RunSnapshots (with live steps, tool counts, queue state, elapsedMs, and idleMs) for a batch.",
   send: "send(runId, prompt, { mode?: 'followup'|'steer' }?) — Send an additional turn or steer message to an active, non-disposed run.",
   cancel: "cancel(id, reason?) — Cancel a runId or batchId (evicts queued tool calls immediately).",
   dispose: "dispose(id) — Dispose a runId or batchId and release its in-memory agent scope.",

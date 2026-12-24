@@ -26,7 +26,7 @@ dsh-swarm-plugin             packages/plugin (external Cordis plugin in the host
 
 | Path | Package name | Role |
 |---|---|---|
-| `packages/protocol` | `@herbin/dsh-swarm-protocol` | Shared Zod schemas and TypeScript types (`exports["."] = ./src/index.ts`). Defines request/response contracts, run/batch snapshots, events, lane names, tool profiles, `wait_input`, REPL methods, `DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock"`, `DEFAULT_MAX_STEPS_BY_PROFILE`, and `MAX_STEPS_LIMIT = 200`. |
+| `packages/protocol` | `@herbin/dsh-swarm-protocol` | Shared Zod schemas and TypeScript types (`exports["."] = ./src/index.ts`). Defines request/response contracts, run/batch snapshots (including live `steps`, `toolCalls`, `toolErrors`, `lastTool`, `waitingLane`, `waitingMs`, `elapsedMs`, `idleMs`), events, lane names, tool profiles, `wait_input`, REPL methods, and `DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock"`. |
 | `packages/plugin` | `dsh-swarm-plugin` | External Cordis plugin mounted in a DSH/BSH host with `inject = ["agents", "llm", "tools", "systemPrompt", "sessionData"]`. Runs the `0600` Unix socket server, `SwarmManager`, lane scheduler, scoped `structured_output`, in-memory `MemorySessionData`, owner-only admin routes, and the Observatory web client. |
 | `packages/mcp` | `dsh-swarm-mcp-server` | Thin Bun MCP stdio server exposing `js` (persistent QuickJS-WASI REPL with a frozen `swarm` object) and `wait_for_event`. |
 | `skills/dsh-swarm/SKILL.md` | — | Agent-facing usage guide for the `dsh_swarm` MCP server. |
@@ -92,18 +92,18 @@ By default the MCP server talks to the long-lived desktop host (`~/.dsh/swarm.so
 - **Persisted by default** (`ephemeral: false`): runs are saved by the host and created with `origin: "side"` when hidden, so they stay out of the desktop sidebar session list/search while remaining reviewable from the Swarm Observatory (one-click **Open session**). Pass `visible: true` to omit `origin` and surface the session in the desktop sidebar. Hidden runs also emit `dsp/mute-session` to suppress completion banners and unread badges.
 - **Ephemeral pure-memory** (`ephemeral: true`): runs use `MemorySessionData` through `ctx.agents.createFromData` — zero disk I/O, no JSONL session persistence, header `origin: "side"`. Tool outputs are capped at 64,000 characters to protect host heap memory. After a terminal status, the in-memory handle is released after the idle TTL (default 10 minutes, configurable via `ephemeralTtlMs`) or on `dispose`; disposed ephemeral sessions can no longer be opened.
 - **Common session metadata**: every run appends `approval/policy` (`{ policy: "never", source: "delegation" }`), `sandbox/mode` (`workspace-write` for `workspace`, otherwise `read-only`), and `plugin:dsh-swarm/meta` (`runId`, optional `batchId`/`label`, `profile`, `ephemeral`, `createdAt`). User messages use `source: { kind: "dsh-swarm" }`, avoiding desktop title-generation side effects.
-- **Limits**: `timeoutMs` defaults to 300,000 ms (range 1,000–1,800,000); `maxSteps` defaults by profile (12 / 24 / 40) with a hard ceiling of 200 (`MAX_STEPS_LIMIT`). Exceeding `maxSteps` fails the run and cancels the agent.
+- **Caller-driven limits & live visibility**: `maxSteps` and `timeoutMs` are **uncapped by default** (`null` in snapshots) and lane queueing does not time out automatically — both are enforced only when explicitly passed by the caller. Instead of guessing hard cutoffs, every `RunSnapshot` returned by `wait_for_event`, `result(runId)`, and `results(batchId)` exposes live `steps`, `maxSteps`, `timeoutMs`, `elapsedMs`, `idleMs`, `toolCalls`, `toolErrors`, `lastTool`, `lastToolLane`, `waitingLane`, `waitingMs`, `lastActivityAt`, and `usage` so the caller can decide whether to let a worker continue, `steer` it to wrap up, or `cancel` it.
 - **History**: disposed runs stay briefly in the Observatory history and can be cleared with `POST /api/dsh-swarm/admin/clear-history` (which also removes batches that become empty). Persisted session files on disk are never deleted. `dispose` frees live handles; persisted runs remain viewable in the host.
 
 ## Tool profiles
 
-`profile` defaults to `"none"`. Profiles control the mounted tools, sandbox mode, and default `maxSteps`.
+`profile` defaults to `"none"`. Profiles control the mounted tools and sandbox mode.
 
-| Profile | Default `maxSteps` | Allowed tools | Sandbox | Notes |
-|---|---|---|---|---|
-| `none` | 12 | none | `read-only` | Suppresses runtime context and injects a minimal `complete` system prompt (~350 input tokens); cheapest for reasoning, extraction, and JSON schema work. |
-| `readonly` | 24 | `read`, `read_image`, `grep`, `glob` | `read-only` | Mounts the `swarm-native` preset and restricts the inherited tool set to the whitelist. |
-| `workspace` | 40 | `read`, `read_image`, `grep`, `glob`, `edit`, `write`, `apply_patch`, `str_replace_editor`, `bash` | `workspace-write` | Mounts `swarm-native`; pass `cwd` for the workspace root. `bash` is the non-persistent sandboxed tool. |
+| Profile | Allowed tools | Sandbox | Notes |
+|---|---|---|---|
+| `none` | none | `read-only` | Suppresses runtime context and injects a minimal `complete` system prompt (~350 input tokens); cheapest for reasoning, extraction, and JSON schema work. |
+| `readonly` | `read`, `read_image`, `grep`, `glob` | `read-only` | Mounts the `swarm-native` preset and restricts the inherited tool set to the whitelist. |
+| `workspace` | `read`, `read_image`, `grep`, `glob`, `edit`, `write`, `apply_patch`, `str_replace_editor`, `bash` | `workspace-write` | Mounts `swarm-native`; pass `cwd` for the workspace root. `bash` is the non-persistent sandboxed tool. |
 
 `allowTools: string[]` overrides the profile whitelist (intersected with tools actually available from the host when `getAll()` exists). Orchestration and interactive tools not listed above stay blocked.
 
@@ -124,7 +124,7 @@ Swarm worker tool calls are wrapped in a per-agent `tools/execute` middleware an
 - An `llm` lease is held from agent start until its turn settles (`whenIdle()`), so the lane also caps concurrent active swarm turns even when batch `concurrency` is higher (batch concurrency is capped at 32).
 - Lane limits are integers from 1 to 64 and can be changed at runtime from the Observatory UI or `POST /api/dsh-swarm/admin/lanes`; increasing a limit immediately admits queued waiters.
 - Queued tool calls honor the run's `AbortSignal`, so cancelling a run evicts its waiters without executing the body.
-- Queue timeout defaults to 120,000 ms (`queueTimeoutMs`), independent of run and tool execution time.
+- Queue timeout defaults to `0` (disabled; `queueTimeoutMs` can be set to a positive ms value if desired). Waiting runs report live `waitingLane` and `waitingMs` in `RunSnapshot` and are evicted immediately on cancellation.
 
 ## Protocol endpoints (Unix Domain Socket)
 
@@ -220,7 +220,7 @@ Then wait with `wait_for_event` (`{ "batchId": "...", "mode": "all", "timeoutMs"
 | `socketPath` | `string` | `process.env.DSH_SWARM_SOCKET` or `~/.dsh/swarm.sock` |
 | `laneLimits` | `Partial<{ llm, "io-light", search, "exec-heavy" }>` | 16 / 8 / 2 / 1 |
 | `ephemeralTtlMs` | `number` | 600000 (10 minutes) |
-| `queueTimeoutMs` | `number` | 120000 |
+| `queueTimeoutMs` | `number` | `0` (disabled) |
 
 Environment variable: `DSH_SWARM_SOCKET` overrides the default socket path for both the plugin and `SwarmClient`. `SwarmClientOptions.socketPath` takes precedence for the MCP client. Socket files are created with mode `0600` (parent directory `0700`) and removed on shutdown.
 

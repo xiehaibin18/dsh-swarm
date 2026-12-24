@@ -61,7 +61,7 @@ const DSP_MUTE_SESSION_EVENT = "dsp/mute-session";
 const SWARM_META_EVENT = "plugin:dsh-swarm/meta";
 const DEFAULT_PURE_SYSTEM_PROMPT = "You are a concise, accurate assistant. Follow the user's instructions directly.";
 const DEFAULT_TOOL_SYSTEM_PROMPT =
-  "You are a focused worker agent. Use the available tools efficiently to complete the task and report concise, evidence-based results.";
+  "You are a focused worker agent. Batch independent tool calls (such as multiple read, grep, or glob calls, or edits to distinct files) in parallel within the same turn to minimize round-trips. Avoid redundant re-reads, and report concise, evidence-based results.";
 const DEFAULT_EPHEMERAL_TTL_MS = 10 * 60_000;
 const MAX_RETAINED_DISPOSED_RUNS = 100;
 const MAX_TOOL_OUTPUT_CHARS = 64_000;
@@ -200,7 +200,10 @@ interface ManagedRun {
   readonly output: OutputAccumulator;
   status: RunStatus;
   steps: number;
+  toolCalls: number;
+  toolErrors: number;
   startedAt: number | null;
+  lastActivityAt: number | null;
   finishedAt: number | null;
   text: string | null;
   structured: unknown;
@@ -216,6 +219,7 @@ interface ManagedRun {
   disposal: Promise<void> | undefined;
   lastTool: string | null;
   lastToolLane: LaneName | null;
+  readonly waitingLeases: Map<symbol, { readonly lane: LaneName; readonly since: number }>;
 }
 
 interface ManagedBatch {
@@ -238,10 +242,7 @@ interface EventWaiter {
   cleanup: () => void;
 }
 
-export interface ObservatoryRun extends RunSnapshot {
-  lastTool: string | null;
-  lastToolLane: LaneName | null;
-}
+export type ObservatoryRun = RunSnapshot;
 
 export interface ObservatorySnapshot {
   readonly listening: boolean;
@@ -749,7 +750,10 @@ export class SwarmManager {
       output: new OutputAccumulator(),
       status: "queued",
       steps: 0,
+      toolCalls: 0,
+      toolErrors: 0,
       startedAt: null,
+      lastActivityAt: null,
       finishedAt: null,
       text: null,
       structured: undefined,
@@ -765,6 +769,7 @@ export class SwarmManager {
       disposal: undefined,
       lastTool: null,
       lastToolLane: null,
+      waitingLeases: new Map(),
     };
   }
 
@@ -784,9 +789,12 @@ export class SwarmManager {
     if (run.controller.signal.aborted || run.status !== "queued") return;
 
     let llmLease;
+    const llmWaitToken = Symbol("lane-wait");
+    run.waitingLeases.set(llmWaitToken, { lane: "llm", since: Date.now() });
     try {
       llmLease = await this.lanes.acquire("llm", run.controller.signal);
     } catch (error) {
+      run.waitingLeases.delete(llmWaitToken);
       if (run.controller.signal.aborted) {
         this.mark_cancelled(run, run.cancelReason ?? error_message(error));
       } else {
@@ -794,6 +802,7 @@ export class SwarmManager {
       }
       return;
     }
+    run.waitingLeases.delete(llmWaitToken);
 
     if (run.controller.signal.aborted) {
       llmLease.release();
@@ -802,7 +811,9 @@ export class SwarmManager {
     }
 
     run.status = "running";
-    run.startedAt = Date.now();
+    const now = Date.now();
+    run.startedAt = now;
+    run.lastActivityAt = now;
     this.arm_run_timeout(run);
     this.emit_event(run, "run_started");
 
@@ -872,7 +883,9 @@ export class SwarmManager {
     }
 
     run.status = "completed";
-    run.finishedAt = Date.now();
+    const now = Date.now();
+    run.finishedAt = now;
+    run.lastActivityAt = now;
     run.text = run.output.collect();
     if (structuredResult !== undefined) {
       run.structured = structuredResult.value;
@@ -985,41 +998,68 @@ export class SwarmManager {
         const lane = classify_tool_lane(exec.name);
         run.lastTool = exec.name;
         run.lastToolLane = lane;
-        if (lane === null) return next();
+        run.toolCalls += 1;
+        run.lastActivityAt = Date.now();
+        if (lane === null) {
+          try {
+            const result = await next();
+            if (result?.isError) run.toolErrors += 1;
+            run.lastActivityAt = Date.now();
+            return result;
+          } catch (error) {
+            run.toolErrors += 1;
+            run.lastActivityAt = Date.now();
+            throw error;
+          }
+        }
 
         const startedAt = performance.now();
-        return this.lanes.run_in_lane(
-          lane,
-          async (lease) => {
-            this.emit_event(run, "tool_started", {
+        const waitToken = Symbol("lane-wait");
+        run.waitingLeases.set(waitToken, { lane, since: Date.now() });
+        let lease;
+        try {
+          lease = await this.lanes.acquire(lane, exec.signal);
+        } finally {
+          run.waitingLeases.delete(waitToken);
+        }
+        try {
+          this.emit_event(run, "tool_started", {
+            toolName: exec.name,
+            lane,
+            queuedMs: lease.queuedMs,
+            steps: run.steps,
+          });
+          try {
+            const result = await next();
+            const isError = Boolean(result?.isError);
+            if (isError) run.toolErrors += 1;
+            run.lastActivityAt = Date.now();
+            this.emit_event(run, "tool_finished", {
               toolName: exec.name,
               lane,
               queuedMs: lease.queuedMs,
+              durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+              isError,
+              steps: run.steps,
             });
-            try {
-              const result = await next();
-              this.emit_event(run, "tool_finished", {
-                toolName: exec.name,
-                lane,
-                queuedMs: lease.queuedMs,
-                durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
-                isError: Boolean(result?.isError),
-              });
-              return result;
-            } catch (error) {
-              this.emit_event(run, "tool_finished", {
-                toolName: exec.name,
-                lane,
-                queuedMs: lease.queuedMs,
-                durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
-                isError: true,
-                error: error_message(error),
-              });
-              throw error;
-            }
-          },
-          exec.signal,
-        );
+            return result;
+          } catch (error) {
+            run.toolErrors += 1;
+            run.lastActivityAt = Date.now();
+            this.emit_event(run, "tool_finished", {
+              toolName: exec.name,
+              lane,
+              queuedMs: lease.queuedMs,
+              durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+              isError: true,
+              error: error_message(error),
+              steps: run.steps,
+            });
+            throw error;
+          }
+        } finally {
+          lease.release();
+        }
       },
     );
 
@@ -1054,29 +1094,39 @@ export class SwarmManager {
       );
     }
 
-    // 7. Enforce maxSteps guard before entering new steps.
-    agentCtx.on(
-      "agent/pre-step",
-      async (
-        payload: { readonly step?: number } | undefined,
-        next: () => Promise<unknown>,
-      ) => {
-        const nextStep = typeof payload?.step === "number" ? payload.step : run.steps + 1;
-        if (nextStep > run.input.maxSteps) {
-          const reason = `Exceeded maxSteps limit (${run.input.maxSteps}).`;
-          this.mark_failed(run, reason);
-          agent.cancel({ kind: "hook", reason });
-          return { kind: "reject" };
-        }
-        return next();
-      },
-    );
+    // 7. Enforce optional caller-specified maxSteps guard before entering new steps.
+    if (run.input.maxSteps !== undefined) {
+      const maxSteps = run.input.maxSteps;
+      agentCtx.on(
+        "agent/pre-step",
+        async (
+          payload: { readonly step?: number } | undefined,
+          next: () => Promise<unknown>,
+        ) => {
+          const nextStep = typeof payload?.step === "number" ? payload.step : run.steps + 1;
+          if (nextStep > maxSteps) {
+            const reason = `Exceeded maxSteps limit (${maxSteps}).`;
+            this.mark_failed(run, reason);
+            agent.cancel({ kind: "hook", reason });
+            return { kind: "reject" };
+          }
+          return next();
+        },
+      );
+    }
 
     // 8. Fold session events for step count, assistant output, token usage, and terminal errors.
     agentCtx.on("session/event", (_session: unknown, event: HostSessionEvent) => {
       if (!event || typeof event !== "object") return;
       if (event.type === "step/start") {
         run.steps += 1;
+        run.lastActivityAt = Date.now();
+      } else if (
+        event.type === "assistant/message" ||
+        event.type === "assistant/attempt" ||
+        event.type === "turn/end"
+      ) {
+        run.lastActivityAt = Date.now();
       }
       run.output.push(event);
       const usage = extract_usage(event.data ?? {});
@@ -1148,7 +1198,9 @@ export class SwarmManager {
     if (is_terminal(run.status)) return;
     this.clear_timeout_timer(run);
     run.status = "failed";
-    run.finishedAt = Date.now();
+    const now = Date.now();
+    run.finishedAt = now;
+    run.lastActivityAt = now;
     run.error = message;
     run.text = run.output.collect();
     this.emit_event(run, "run_failed", {
@@ -1163,7 +1215,9 @@ export class SwarmManager {
     if (is_terminal(run.status)) return;
     this.clear_timeout_timer(run);
     run.status = "cancelled";
-    run.finishedAt = Date.now();
+    const now = Date.now();
+    run.finishedAt = now;
+    run.lastActivityAt = now;
     run.error = reason;
     run.text = run.output.collect();
     this.emit_event(run, "run_cancelled", {
@@ -1176,10 +1230,12 @@ export class SwarmManager {
 
   private arm_run_timeout(run: ManagedRun): void {
     this.clear_timeout_timer(run);
+    if (run.input.timeoutMs === undefined) return;
+    const timeoutMs = run.input.timeoutMs;
     run.timeoutTimer = setTimeout(() => {
-      const reason = `Run timed out after ${run.input.timeoutMs} ms.`;
+      const reason = `Run timed out after ${timeoutMs} ms.`;
       this.cancel_single_run(run, reason);
-    }, run.input.timeoutMs);
+    }, timeoutMs);
   }
 
   private clear_timeout_timer(run: ManagedRun): void {
@@ -1379,6 +1435,23 @@ export class SwarmManager {
   }
 
   private snapshot_run(run: ManagedRun): RunSnapshot {
+    const now = Date.now();
+    const endTime = run.finishedAt ?? (run.startedAt !== null ? now : null);
+    const elapsedMs =
+      run.startedAt !== null && endTime !== null ? Math.max(0, endTime - run.startedAt) : null;
+    const idleMs =
+      run.status === "running" && run.lastActivityAt !== null ? Math.max(0, now - run.lastActivityAt) : null;
+
+    let waitingLane: LaneName | null = null;
+    let earliestWaitSince: number | null = null;
+    for (const entry of run.waitingLeases.values()) {
+      if (earliestWaitSince === null || entry.since < earliestWaitSince) {
+        earliestWaitSince = entry.since;
+        waitingLane = entry.lane;
+      }
+    }
+    const waitingMs = earliestWaitSince !== null ? Math.max(0, now - earliestWaitSince) : null;
+
     return {
       runId: run.runId,
       batchId: run.batchId,
@@ -1390,9 +1463,20 @@ export class SwarmManager {
       ephemeral: run.input.ephemeral,
       status: run.status,
       steps: run.steps,
+      maxSteps: run.input.maxSteps ?? null,
+      timeoutMs: run.input.timeoutMs ?? null,
+      toolCalls: run.toolCalls,
+      toolErrors: run.toolErrors,
+      lastTool: run.lastTool,
+      lastToolLane: run.lastToolLane,
+      waitingLane,
+      waitingMs,
       createdAt: run.createdAt,
       startedAt: run.startedAt,
+      lastActivityAt: run.lastActivityAt,
       finishedAt: run.finishedAt,
+      elapsedMs,
+      idleMs,
       text: run.text,
       ...(run.structured !== undefined ? { structured: run.structured } : {}),
       ...(run.usage !== undefined ? { usage: run.usage } : {}),
@@ -1402,11 +1486,7 @@ export class SwarmManager {
   }
 
   private snapshot_observatory_run(run: ManagedRun): ObservatoryRun {
-    return {
-      ...this.snapshot_run(run),
-      lastTool: run.lastTool,
-      lastToolLane: run.lastToolLane,
-    };
+    return this.snapshot_run(run);
   }
 
   private batch_recency(batch: ManagedBatch): number {

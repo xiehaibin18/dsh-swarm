@@ -26,7 +26,7 @@ dsh-swarm-plugin             packages/plugin（宿主内的外部 Cordis 插件�
 
 | 路径 | 包名 | 作用 |
 |---|---|---|
-| `packages/protocol` | `@herbin/dsh-swarm-protocol` | 共享的 Zod schema 与 TypeScript 类型（`exports["."] = ./src/index.ts`）。定义请求/响应契约、run/batch 快照、事件、车道名称、工具预设档位、`wait_input`、REPL 方法、`DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock"`、`DEFAULT_MAX_STEPS_BY_PROFILE` 以及 `MAX_STEPS_LIMIT = 200`。 |
+| `packages/protocol` | `@herbin/dsh-swarm-protocol` | 共享的 Zod schema 与 TypeScript 类型（`exports["."] = ./src/index.ts`）。定义请求/响应契约、run/batch 快照（含实时 `steps`、`toolCalls`、`toolErrors`、`lastTool`、`waitingLane`、`waitingMs`、`elapsedMs`、`idleMs`）、事件、车道名称、工具预设档位、`wait_input`、REPL 方法以及 `DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock"`。 |
 | `packages/plugin` | `dsh-swarm-plugin` | 挂载在 DSH/BSH 宿主中的外部 Cordis 插件，声明 `inject = ["agents", "llm", "tools", "systemPrompt", "sessionData"]`。负责 `0600` Unix Socket 服务、`SwarmManager`、分级车道调度、作用域 `structured_output`、纯内存 `MemorySessionData`、仅 owner 可访问的管理路由以及 Observatory Web 客户端。 |
 | `packages/mcp` | `dsh-swarm-mcp-server` | 极薄的 Bun MCP stdio 服务器，只暴露 `js`（注入冻结 `swarm` 对象的持久化 QuickJS-WASI REPL）与 `wait_for_event` 两个工具。 |
 | `skills/dsh-swarm/SKILL.md` | — | 面向 Agent 的 `dsh_swarm` MCP 使用指南。 |
@@ -92,18 +92,18 @@ bun run build:plugin    # bun run --cwd packages/plugin build
 - **默认落盘持久化**（`ephemeral: false`）：run 由宿主保存；隐藏 run 创建时带 `origin: "side"`，因此不会出现在桌面侧边栏的会话列表/搜索中，但仍可在 Swarm Observatory 中一键 **查看会话** 复盘完整轨迹。传入 `visible: true` 可省略 `origin`，让会话直接出现在桌面侧边栏。隐藏 run 还会发出 `dsp/mute-session` 事件，避免桌面端弹出完成横幅或未读角标。
 - **按需纯内存**（`ephemeral: true`）：run 通过 `ctx.agents.createFromData` 使用 `MemorySessionData` —— 零磁盘 I/O、不写 JSONL 会话文件，header 仍带 `origin: "side"`。工具输出会被截断到 64,000 字符以保护宿主堆内存。进入终态后，内存句柄会在空闲 TTL（默认 10 分钟，可通过 `ephemeralTtlMs` 配置）到期或 `dispose` 时释放；已释放的纯内存会话不能再打开。
 - **公共会话元数据**：每个 run 都会追加 `approval/policy`（`{ policy: "never", source: "delegation" }`）、`sandbox/mode`（`workspace` 档位为 `workspace-write`，其余为 `read-only`）以及 `plugin:dsh-swarm/meta`（`runId`、可选 `batchId`/`label`、`profile`、`ephemeral`、`createdAt`）。用户消息使用 `source: { kind: "dsh-swarm" }`，避免触发桌面端自动标题生成等副作用。
-- **限制**：`timeoutMs` 默认 300,000 ms（范围 1,000–1,800,000）；`maxSteps` 按档位默认 12 / 24 / 40，硬上限 200（`MAX_STEPS_LIMIT`）。超出 `maxSteps` 会将该 run 标记为失败并取消 Agent。
+- **由调用方决断的限制与实时观测**：`maxSteps` 与 `timeoutMs` **默认均不设上限**（快照中为 `null`），资源车道排队也不自动超时强杀，仅在调用方显式传入时生效。每次 `wait_for_event`、`result(runId)` 与 `results(batchId)` 返回的 `RunSnapshot` 都会实时携带 `steps`、`maxSteps`、`timeoutMs`、`elapsedMs`、`idleMs`、`toolCalls`、`toolErrors`、`lastTool`、`lastToolLane`、`waitingLane`、`waitingMs`、`lastActivityAt` 和 `usage`，方便调用方透明观察进度并自行决定继续等待、`steer` 收尾或 `cancel`。
 - **历史记录**：已释放（disposed）的 run 会短暂保留在看板历史中，可通过 `POST /api/dsh-swarm/admin/clear-history` 清除（同时移除随之变空的 batch）。已落盘的会话文件永远不会被删除。`dispose` 只释放活跃句柄；落盘 run 仍可在宿主中查看。
 
 ## 工具预设档位
 
-`profile` 默认为 `"none"`。档位决定挂载的工具、沙箱模式与默认 `maxSteps`。
+`profile` 默认为 `"none"`。档位决定挂载的工具与沙箱模式。
 
-| 档位 | 默认 `maxSteps` | 允许的工具 | 沙箱 | 说明 |
-|---|---|---|---|---|
-| `none` | 12 | 无 | `read-only` | 抑制运行时上下文，仅注入极简的 `complete` 系统提示词（约 350 input tokens）；最适合纯推理、抽取与 JSON Schema 任务，成本最低。 |
-| `readonly` | 24 | `read`, `read_image`, `grep`, `glob` | `read-only` | 挂载 `swarm-native` 预设，并把继承的工具集裁剪到白名单。 |
-| `workspace` | 40 | `read`, `read_image`, `grep`, `glob`, `edit`, `write`, `apply_patch`, `str_replace_editor`, `bash` | `workspace-write` | 挂载 `swarm-native`；请传入 `cwd` 指定工作区根目录。`bash` 为非持久化沙箱工具。 |
+| 档位 | 允许的工具 | 沙箱 | 说明 |
+|---|---|---|---|
+| `none` | 无 | `read-only` | 抑制运行时上下文，仅注入极简的 `complete` 系统提示词（约 350 input tokens）；最适合纯推理、抽取与 JSON Schema 任务，成本最低。 |
+| `readonly` | `read`, `read_image`, `grep`, `glob` | `read-only` | 挂载 `swarm-native` 预设，并把继承的工具集裁剪到白名单。 |
+| `workspace` | `read`, `read_image`, `grep`, `glob`, `edit`, `write`, `apply_patch`, `str_replace_editor`, `bash` | `workspace-write` | 挂载 `swarm-native`；请传入 `cwd` 指定工作区根目录。`bash` 为非持久化沙箱工具。 |
 
 `allowTools: string[]` 可覆盖档位白名单（当宿主提供 `getAll()` 时，再与实际可用工具取交集）。上表之外的编排类与交互类工具保持屏蔽。
 
@@ -124,7 +124,7 @@ bun run build:plugin    # bun run --cwd packages/plugin build
 - `llm` 车道租约从 Agent 启动一直占用到该轮次结束（`whenIdle()`），因此即使批次 `concurrency` 更高，它同时也会限制并发活跃的集群轮次（批次并发上限为 32）。
 - 车道上限为 1～64 的整数，可在运行时通过 Observatory UI 或 `POST /api/dsh-swarm/admin/lanes` 调整；提高上限会立即唤醒排队中的等待者。
 - 排队中的工具调用会响应 run 的 `AbortSignal`，因此取消 run 会立刻把等待者移出队列，且不会执行工具函数。
-- 排队超时默认 120,000 ms（`queueTimeoutMs`），与 run 超时及工具执行耗时相互独立。
+- 排队超时默认 `0`（不自动因排队时间强杀；需要时可为 `queueTimeoutMs` 配置正整数毫秒值）。排队中的 run 会在 `RunSnapshot` 中实时暴露 `waitingLane` 与 `waitingMs`，并在任务取消时立即移出队列。
 
 ## 协议端点（Unix Domain Socket）
 
@@ -220,7 +220,7 @@ globalThis.auditBatch = b.batchId;
 | `socketPath` | `string` | `process.env.DSH_SWARM_SOCKET` 或 `~/.dsh/swarm.sock` |
 | `laneLimits` | `Partial<{ llm, "io-light", search, "exec-heavy" }>` | 16 / 8 / 2 / 1 |
 | `ephemeralTtlMs` | `number` | 600000（10 分钟） |
-| `queueTimeoutMs` | `number` | 120000 |
+| `queueTimeoutMs` | `number` | `0`（不限制） |
 
 环境变量：`DSH_SWARM_SOCKET` 会同时覆盖插件与 `SwarmClient` 的默认 socket 路径；MCP 客户端优先使用 `SwarmClientOptions.socketPath`。socket 文件权限为 `0600`（父目录 `0700`），关停时会被删除。
 

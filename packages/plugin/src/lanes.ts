@@ -14,7 +14,8 @@ export const DEFAULT_LANE_LIMITS: LaneLimits = {
   "exec-heavy": 1,
 };
 
-export const DEFAULT_QUEUE_TIMEOUT_MS = 120_000;
+// 0 disables implicit queue timeouts so callers observe waitingLane/waitingMs and decide when to cancel.
+export const DEFAULT_QUEUE_TIMEOUT_MS = 0;
 
 const IO_LIGHT_TOOLS = new Set(["read", "read_image", "web_fetch"]);
 const SEARCH_TOOLS = new Set(["grep", "glob", "web_search"]);

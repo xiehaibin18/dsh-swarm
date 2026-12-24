@@ -69,7 +69,7 @@ flowchart LR
 ### 关键细节
 1. **仅拦截集群 Agent，不影响人类桌面对话**：车道中间件挂在每个集群 Agent 自己的 `agentCtx.on('tools/execute', ...)` 上（利用 BSH 原生按 Agent 作用域过滤），桌面端人类正常会话完全不受集群排队影响。
 2. **排队即支持取消**：等待信号量时绑定 `exec.signal`。任务在排队期间被取消，立刻移出队列并抛出 `AbortError`，BSH 会将其准确记为 `ABORTED_BEFORE_DISPATCH`，不会空跑重工具。
-3. **超时解耦**：工具执行超时从**拿到车道、真正开始执行**时起算；同时单独设一个排队超时（如 `queueTimeoutMs`），防止任务无限积压。
+3. **超时解耦与透明排队**：工具执行超时从**拿到车道、真正开始执行**时起算；排队超时 `queueTimeoutMs` 默认为 `0`（不因排队强杀，按需可配），同时通过 `RunSnapshot.waitingLane` / `waitingMs` 实时暴露排队状态，取消时立即移出队列。
 4. **复用内置输出裁剪与防爆兜底**：BSH `dsh-base` 已默认挂载 `dsh-spill-policy` 与 `dsh-compaction-tool-result-pruner`（`thresholdChars: 8192`），可自动压缩超长工具输出；对纯内存临时集群任务，无需重复造轮子，但可在 `tools/post-execute` 补充单次硬字节上限防异常大对象。
 
 ---
@@ -93,7 +93,7 @@ flowchart LR
 4. **零副作用消息来源与防失控护栏**
    - 投递输入时强制使用 `source: { kind: 'dsh-swarm' }`（而非 `'user'`）：经核实 `dsh-session-title` 仅对 `source.kind === 'user'` 触发自动标题生成，可**彻底避免 20 个集群任务意外触发 20 次后台标题 LLM 请求**。
    - `system` 自定义提示词默认通过 `agentCtx.systemPrompt.section({ name: 'swarm:instructions', complete: true, ... })` 独占注入（省略时使用极简默认提示词，且存在 `schema` 时自动合并 `structured_output` 指令，避免被 `complete: true` 遮蔽或混入桌面端长 persona）。
-   - `maxSteps`（按 `profile` 分级默认：`none` 12 / `readonly` 24 / `workspace` 40，上限 200）：通过 `agent/pre-step` 钩子强制封顶，既留足多文件读写/排查步数，也避免开源模型陷入工具死循环；`timeoutMs` 到点自动 `agent.cancel(...)`。
+   - `maxSteps`、`timeoutMs` 与车道排队时长默认均不设程序硬上限（仅在调用方显式传入时启用自动拦截/取消），避免误杀正在推进的任务；同时每个 `RunSnapshot` 实时暴露 `steps`、`elapsedMs`、`idleMs`、`toolCalls`、`toolErrors`、`lastTool`、`waitingLane`、`waitingMs`、`lastActivityAt` 与 `usage`，让调用方在每次唤醒时清晰掌握个体进度并自主决定继续、`steer` 或 `cancel`。
 5. **双通道生命周期（默认落盘可复盘 vs 按需纯内存零落盘）**
    - **默认 `ephemeral: false`（落盘持久化，随时可复盘）**：走 `ctx.agents.create({ sessionId, meta: { cwd, origin: visible ? undefined : 'side' }, ... })`——默认 `origin: 'side'`，会话完整落盘但被桌面侧边栏的列表/搜索过滤（不污染人类会话列表）；任何时刻都能在 Swarm Observatory 看板里一键跳转到原生 BSH 会话复盘完整轨迹。仅当显式传 `visible: true` 时才省去 `origin`，直接在 BSH 桌面 UI 侧边栏里实时围观。
    - **按需 `ephemeral: true`（纯内存零落盘）**：通过 `ctx.agents.createFromData(memoryData, { agentOptions, signal, setup })` 绕过 `session-persistence-jsonl`——零磁盘 I/O、零 `flock` 原生文件锁、同样以 `origin: 'side'` 标记 header 不进入桌面侧边栏；终态后保留精简结果供读取，超过空闲 TTL（例如 10 分钟）或调用 `POST /v1/dispose` 后立即 `handle.dispose()` 彻底回收，释放后看板提示该会话无法再跳转。

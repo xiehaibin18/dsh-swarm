@@ -103,7 +103,7 @@ export class SwarmClient {
       case "run": {
         const [input] = repl_args.run.parse(supplied);
         const created = run_snapshot_schema.parse(await this.request("POST", "/v1/runs", input));
-        const waitMs = Math.min(input.timeoutMs, SYNC_RUN_WAIT_MS);
+        const waitMs = Math.min(input.timeoutMs ?? SYNC_RUN_WAIT_MS, SYNC_RUN_WAIT_MS);
         const waited = await this.wait_for_event({
           ids: [created.runId],
           mode: "all",

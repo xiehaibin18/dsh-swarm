@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { classify_tool_lane, LaneScheduler } from "../src/lanes.ts";
+import { classify_tool_lane, DEFAULT_QUEUE_TIMEOUT_MS, LaneScheduler } from "../src/lanes.ts";
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -94,7 +94,9 @@ describe("LaneScheduler", () => {
     expect(scheduler.stats()["exec-heavy"]).toEqual({ limit: 1, active: 0, queued: 0 });
   });
 
-  test("rejects queued waiter on queue timeout", async () => {
+  test("disables queue timeout by default and rejects queued waiter only when explicitly configured", async () => {
+    expect(DEFAULT_QUEUE_TIMEOUT_MS).toBe(0);
+
     const scheduler = new LaneScheduler({ "exec-heavy": 1 }, 35);
     const blocker = Promise.withResolvers<void>();
     const first = scheduler.run_in_lane("exec-heavy", async () => {

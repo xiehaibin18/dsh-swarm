@@ -37,7 +37,7 @@ The `dsh_swarm` MCP server connects to the local `dsh-swarm-plugin` inside the r
          model: "deepseek-flash",
          profile: "readonly", // "none" (default) | "readonly" | "workspace"
          cwd: "/abs/path/to/repo",
-         maxSteps: 24, // optional; defaults by profile: none=12, readonly=24, workspace=40 (max 200)
+         // maxSteps and timeoutMs are optional and uncapped by default; pass them only when you want a hard cap.
          prompt: `Audit ${dir} and report findings via structured_output.`,
          schema: {
            type: "object",
@@ -55,9 +55,10 @@ The `dsh_swarm` MCP server connects to the local `dsh-swarm-plugin` inside the r
      ({ batchId: b.batchId, runIds: b.runIds });
    }
    ```
-   - **`profile: "none"`** (default, default `maxSteps: 12`): zero tools, minimal prompt (~350 input tokens), fastest and cheapest for pure reasoning, classification, or JSON extraction.
-   - **`profile: "readonly"`** (default `maxSteps: 24`): mounts the lean `swarm-native` preset (zero PTC subprocesses) and restricts to `read`, `read_image`, `grep`, `glob`.
-   - **`profile: "workspace"`** (default `maxSteps: 40`, ceiling `200`): adds `edit`, `write`, `apply_patch`, `bash` (sandboxed `workspace-write`, non-persistent). Always pass `cwd`.
+   - **`profile: "none"`** (default): zero tools, minimal prompt (~350 input tokens), fastest and cheapest for pure reasoning, classification, or JSON extraction.
+   - **`profile: "readonly"`**: mounts the lean `swarm-native` preset (zero PTC subprocesses) and restricts to `read`, `read_image`, `grep`, `glob`.
+   - **`profile: "workspace"`**: adds `edit`, `write`, `apply_patch`, `bash` (sandboxed `workspace-write`, non-persistent). Always pass `cwd`.
+   - **`maxSteps` and `timeoutMs` are uncapped by default** (`null` in snapshots) and lane queueing does not time out automatically. Every `wait_for_event`, `swarm.result(runId)`, and `swarm.results(batchId)` snapshot reports live `steps`, `elapsedMs`, `idleMs`, `toolCalls`, `toolErrors`, `lastTool`, `lastToolLane`, `waitingLane`, `waitingMs`, and `usage` so you can judge worker health yourself and intervene via `steer` or `cancel`. Pass `maxSteps` or `timeoutMs` only when you explicitly want an automatic hard cutoff.
    - Use `allowTools: [...]` to fine-tune the whitelist. Runs are **persisted by default** (`ephemeral: false`) with `origin: "side"` (hidden from the desktop sidebar session list/search, yet clickable anytime from the Swarm Observatory to inspect the full workflow). Pass `ephemeral: true` for zero-disk throwaway pure-memory runs, or `visible: true` to also show a persisted run in the desktop sidebar.
 
 3. **Wait outside `js` with `wait_for_event`**:
@@ -76,6 +77,15 @@ The `dsh_swarm` MCP server connects to the local `dsh-swarm-plugin` inside the r
    await swarm.cancel(batchId) // accepts batchId or runId
    await swarm.dispose(batchId) // always dispose live agent handles when done (persisted logs remain viewable)
    ```
+
+## Budget, Reasoning & Prompting Guidelines
+
+- **Match `reasoningEffort` to task difficulty**: Avoid defaulting every batch worker to `"high"` — high reasoning easily doubles step latency (7–25 s/step). Prefer omitting `reasoningEffort` or using `"medium"` for mechanical cleanups, doc authoring, repo audits, and template edits; reserve `"high"` for hard debugging, tricky algorithms, or deep design reviews.
+- **Avoid premature hard cutoffs**: Omit `timeoutMs` and `maxSteps` by default so productive workers are not killed right before finishing. Rely on `wait_for_event` heartbeats (50 s) to monitor live progress instead of guessing a tight 5–6 minute wall-clock limit.
+- **Scope each worker tightly**: Keep each `workspace` worker focused on a bounded slice (typically 1–5 files or one clear objective). For large multi-stage work (audit + refactor + bilingual docs + tests), split into a `readonly` planning pass followed by focused `workspace` workers rather than stuffing everything into one worker.
+- **Observe live worker health and intervene deliberately**: On each `wait_for_event` wakeup (or `swarm.results(batchId)`), inspect each worker's `elapsedMs`, `idleMs`, `steps`, `toolCalls`, `toolErrors`, `lastTool`, `waitingLane`, `waitingMs`, and `usage`. If a worker is progressing cleanly (`toolErrors: 0`, low `idleMs`) or simply waiting in a lane (`waitingLane !== null`), let it finish; if it is spinning on repeated errors or stalled with high `idleMs`, intervene with `await swarm.send(runId, "Wrap up and summarize now.", { mode: "steer" })` or `await swarm.cancel(runId)`.
+- **Keep batched parallel tool calls & wrap-up habits**: The default tool system prompt already instructs `readonly`/`workspace` workers to batch independent `read`/`grep`/`glob` calls (and edits to distinct files) in parallel. If you pass a custom `system` prompt that overrides the default, retain that guidance.
+- **Continue instead of restarting after a timeout or manual stop**: Persisted runs keep both their workspace edits and full conversation history. Before calling `dispose`, inspect `swarm.result(runId)` or workspace `git diff`, and use `await swarm.send(runId, "Summarize completed changes and finish the remaining items.")` to finish the last mile without re-burning tokens from scratch.
 
 ## Rules & Constraints
 
