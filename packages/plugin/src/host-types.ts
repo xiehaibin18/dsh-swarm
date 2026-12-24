@@ -178,7 +178,6 @@ export interface HostCreateAgentOptions {
 }
 
 export interface HostCreateAgentFromDataOptions {
-  readonly mode: "create" | "restore";
   readonly agentOptions?: HostAgentOptions;
   readonly signal?: AbortSignal;
   readonly setup?: (agentCtx: HostAgentContext, agent: HostAgent) => void | Promise<void>;

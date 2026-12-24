@@ -907,7 +907,6 @@ export class SwarmManager {
         origin: "side",
       });
       return this.ctx.agents.createFromData(memoryData, {
-        mode: "create",
         agentOptions,
         signal: run.controller.signal,
         setup,
