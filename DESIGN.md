@@ -37,7 +37,7 @@
 ```mermaid
 flowchart LR
     AGY["Antigravity / 宿主 Agent"] -->|MCP stdio: js + wait_for_event| MCP["dsh-swarm-mcp (极薄 Bun REPL 壳)"]
-    MCP -->|HTTP / NDJSON over Unix Socket 0600| PLUGIN["dsh-swarm-plugin (外部 BSH/DSH 插件)"]
+    MCP -->|HTTP + JSON over Unix Socket 0600| PLUGIN["dsh-swarm-plugin (外部 BSH/DSH 插件)"]
 
     subgraph BSH["BSH Host 进程 (常驻桌面 AOT 或独立无头实例)"]
         PLUGIN --> POOL["Swarm Run Manager (ctx.agents.create 并发池)"]
@@ -61,9 +61,9 @@ flowchart LR
 
 | 车道（Lane） | 典型工具（已核实 BSH 实际工具名） | 默认并发上限 | 设计目的 |
 |---|---|---:|---|
-| `llm` | 上游模型请求（通过 `llm/stream` waterfall 或批次调度器按 provider 限流） | `16` | 纯网络异步 I/O，放开并发让蜂群同时思考，主要防上游限流 |
+| `llm` | 集群 run 启动/追问轮次准入（租约占用至该轮次结束，同时限制并发活跃轮次） | `16` | 纯网络异步 I/O，放开并发让蜂群同时思考，主要防上游限流 |
 | `io-light` | `read`、`read_image`、`web_fetch` | `8` | 轻量读文件与拉取，快速放行 |
-| `search` | `grep`（ripgrep）、`glob`、`web_search` | `2`～`3` | 防止几十个 Agent 同时起 `rg` 把内存和磁盘打满 |
+| `search` | `grep`（ripgrep）、`glob`、`web_search` | `2` | 防止几十个 Agent 同时起 `rg` 把内存和磁盘打满 |
 | `exec-heavy` | `bash`（`dsh-tool-bash` 沙箱非持久命令）、`write`、`edit`、`apply_patch`、`str_replace_editor` | `1` | 重型命令与写入自动排队串行，防 Mac 卡死与同目录写冲突 |
 
 ### 关键细节
@@ -96,7 +96,7 @@ flowchart LR
    - `maxSteps`（按 `profile` 分级默认：`none` 12 / `readonly` 24 / `workspace` 40，上限 200）：通过 `agent/pre-step` 钩子强制封顶，既留足多文件读写/排查步数，也避免开源模型陷入工具死循环；`timeoutMs` 到点自动 `agent.cancel(...)`。
 5. **双通道生命周期（默认落盘可复盘 vs 按需纯内存零落盘）**
    - **默认 `ephemeral: false`（落盘持久化，随时可复盘）**：走 `ctx.agents.create({ sessionId, meta: { cwd, origin: visible ? undefined : 'side' }, ... })`——默认 `origin: 'side'`，会话完整落盘但被桌面侧边栏的列表/搜索过滤（不污染人类会话列表）；任何时刻都能在 Swarm Observatory 看板里一键跳转到原生 BSH 会话复盘完整轨迹。仅当显式传 `visible: true` 时才省去 `origin`，直接在 BSH 桌面 UI 侧边栏里实时围观。
-   - **按需 `ephemeral: true`（纯内存零落盘）**：通过 `ctx.agents.createFromData(memoryData, { mode: 'create', agentOptions, setup })` 绕过 `session-persistence-jsonl`——零磁盘 I/O、零 `flock` 原生文件锁、同样以 `origin: 'side'` 标记 header 不进入桌面侧边栏；终态后保留精简结果供读取，超过空闲 TTL（例如 10 分钟）或调用 `POST /dispose` 后立即 `handle.dispose()` 彻底回收，释放后看板提示该会话无法再跳转。
+   - **按需 `ephemeral: true`（纯内存零落盘）**：通过 `ctx.agents.createFromData(memoryData, { agentOptions, signal, setup })` 绕过 `session-persistence-jsonl`——零磁盘 I/O、零 `flock` 原生文件锁、同样以 `origin: 'side'` 标记 header 不进入桌面侧边栏；终态后保留精简结果供读取，超过空闲 TTL（例如 10 分钟）或调用 `POST /v1/dispose` 后立即 `handle.dispose()` 彻底回收，释放后看板提示该会话无法再跳转。
    - **历史清理**：已释放（disposed）的 run 会短暂保留在看板历史里，可调用 `POST /api/dsh-swarm/admin/clear-history`（或看板「清空已释放历史」按钮）一并移除已释放 run 与随之变空的 batch；已落盘的会话文件不会被删除。
 
 ---
@@ -105,20 +105,44 @@ flowchart LR
 
 ### 传输层
 - **通道**：Unix Domain Socket（默认 `~/.dsh/swarm.sock`，文件权限 `0600`），仅本机当前用户可访问，彻底绕开 BSH LAN 端口暴露风险。
-- **格式**：Bun 原生 `Bun.serve({ unix })` 提供的极简本地 HTTP + JSON 接口（事件流可用长轮询 `runs.wait` 或 NDJSON，优先长轮询游标模式，最稳定且天然适配 MCP 的 `wait_for_event`）。
+- **格式**：Bun 原生 `Bun.serve({ unix })` 提供的极简本地 HTTP + JSON 接口（全部以 `/v1/*` 为前缀；事件流使用游标长轮询 `POST /v1/wait`，最稳定且天然适配 MCP 的 `wait_for_event`）。
 
-### 最小端点清单（8 个动作）
+### 最小端点清单（UDS `/v1/*`）
 
 | 方法与路径 | 作用 | 说明 |
 |---|---|---|
-| `GET /health` | 存活与负载探测 | 返回进程 PID、内存 RSS、活跃 run 数、各车道当前排队/占用数 |
-| `GET /models` | 列出可用路由 | 直接读取 BSH 当前可用的 provider / model 目录（含 Responses 路由） |
-| `POST /runs` | 启动单个 run | 传 `provider`, `model`, `prompt`, `system?`, `profile?`, `allowTools?`, `schema?`, `cwd?`, `maxSteps?`, `timeoutMs?`, `ephemeral?`, `visible?`；`ephemeral` 默认 `false`（落盘、`origin: 'side'` 可复盘），`visible: true` 才进桌面侧边栏 |
-| `POST /batches` | 批量启动一组 run | 一次提交多个任务，支持 `batchConcurrency` 控制同时起跑数量，返回 `batchId` 和各 `runId` |
-| `POST /wait` | 游标阻塞等待 | 传 `{ ids, batchId?, mode: 'any' \| 'all', after?, wakeOn?, timeoutMs? }`，任一或全部到达目标状态立即唤醒 |
-| `POST /runs/:id/send` | 追加多轮消息 | 对尚未 dispose 的 run 追加 `followup` / `steer` |
-| `POST /cancel` | 取消任务 | 支持按 `runId` 或 `batchId` 一键取消（连带踢出排队中的工具调用） |
-| `POST /dispose` | 释放资源 | 支持按 `runId` 或 `batchId` 立刻释放 Agent 句柄与内存缓存 |
+| `GET /v1/health` | 存活与负载探测 | 返回进程 PID、内存 RSS、活跃 run 数、各车道当前排队/占用数 |
+| `GET /v1/models` | 列出可用路由 | 直接读取宿主当前可用的 provider / model 目录（含 Responses 路由） |
+| `POST /v1/runs` | 启动单个 run | 传 `provider?`, `model?`, `prompt`, `system?`, `profile?`, `allowTools?`, `schema?`, `cwd?`, `maxSteps?`, `timeoutMs?`, `ephemeral?`, `visible?` 等；`ephemeral` 默认 `false`（落盘、`origin: 'side'` 可复盘），`visible: true` 才进桌面侧边栏 |
+| `GET /v1/runs/:id` | 查询单个 run | 返回 `RunSnapshot`（状态、文本、`structured`、`usage`、错误与 `disposed`） |
+| `POST /v1/runs/:id/send` | 追加多轮消息 | 对尚未 dispose 的 run 追加 `followup` / `steer` |
+| `POST /v1/batches` | 批量启动一组 run | 一次提交多个任务，支持 `concurrency` 控制同时起跑数量，返回 `batchId` 和各 `runId` |
+| `GET /v1/batches/:id` | 查询整批 | 返回 `BatchSnapshot` 及各 run 快照 |
+| `POST /v1/wait` | 游标阻塞等待 | 传 `{ ids?, batchId?, mode: 'any' \| 'all', after?, wakeOn?, timeoutMs? }`，任一或全部到达目标状态立即唤醒 |
+| `POST /v1/cancel` | 取消任务 | 支持按 `runId` 或 `batchId` 一键取消（连带踢出排队中的工具调用） |
+| `POST /v1/dispose` | 释放资源 | 支持按 `runId` 或 `batchId` 立刻释放 Agent 句柄与内存缓存 |
+
+### Swarm Observatory 管理路由（已实现）
+
+插件在宿主暴露 `webServer` 时，以 `auth: "required"` 注册以下仅 owner 可调用的管理路由（`/api/dsh-swarm/admin/*`）：
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /api/dsh-swarm/admin/status` | 返回观测快照（监听状态、socket 路径、PID/RSS、车道占用与排队、批次/独立任务、Token 汇总），并按运行时磁盘探测附带可选的 `mcpEntryPath`（MCP 入口不存在时省略，避免写死本机路径） |
+| `POST /api/dsh-swarm/admin/lanes` | 热更新四类车道并发上限（1～64 整数）；提高上限时立即唤醒排队中的等待者 |
+| `POST /api/dsh-swarm/admin/cancel` | 紧急取消全部活跃/排队任务，或按 `runId` / `batchId` 取消 |
+| `POST /api/dsh-swarm/admin/dispose` | 紧急释放全部内存 Agent 句柄，或按 `runId` / `batchId` 释放 |
+| `POST /api/dsh-swarm/admin/clear-history` | 从看板移除已释放的历史 run 及随之变空的 batch；已落盘的会话文件不会被删除 |
+
+### Swarm Observatory 桌面侧边栏 UI（已实现）
+
+`packages/plugin/src/client/client.js` 作为宿主 Web 客户端 bundle 注册（`main`、`sidebar.panellist`、`sidebar.panellist.trailing`、`plugins.bundle.config` 槽位，中英双语 `dshSwarm` 词典）：
+
+- **左侧栏全局面板与图标**：`sidebar.panellist` 提供图标与可访问标签（`order: 20`），点击进入全高 `main` 面板。
+- **活跃数角标**：`sidebar.panellist.trailing` 复用共享状态 store，仅在面板未自行轮询时低速兜底刷新。
+- **观测与调控**：车道占用进度条、上限输入与保存、批次折叠与进度、独立任务/批次的一键取消与释放、应急「取消全部 / 释放全部」、清空已释放历史。
+- **会话跳转**：已落盘并可复盘的 run 可一键在宿主中打开原生会话；已释放的纯内存会话会禁用跳转并给出提示。
+- **MCP 快速接入**：按状态响应里的 `mcpEntryPath` 生成可复制的 `mcpServers` JSON；解析不到时回退到中性占位路径 `<path-to-dsh-swarm>/packages/mcp/src/index.ts`。
 
 ### 精简事件模型
 每个 run 维护单调递增序号 `seq`，默认只对外暴露高价值事件（不把逐 token 细碎分片全塞进 MCP 污染上下文）：
@@ -160,7 +184,7 @@ const batch = await swarm.batch(
     provider: 'deepseek-gateway',
     model: 'deepseek-chat',
     profile: 'readonly',
-    cwd: '/Users/herbin/Develop/beepseek-harness',
+    cwd: '/abs/path/to/repo',
     prompt: `Audit ${dir} for potential memory leaks and return JSON { dir, findings }.`,
     maxSteps: 10,
   })),
@@ -174,26 +198,33 @@ batch.batchId // 保存 batchId，接着用 wait_for_event 等全部或逐个回
 
 ## 7. 建议目录结构（单仓双入口 + 共享协议）
 
-把插件、MCP 客户端和共享协议类型放在同一个仓库 `~/Develop/dsh-swarm` 里，避免协议漂移：
+把插件、MCP 客户端和共享协议类型放在同一个仓库 `dsh-swarm` 里，避免协议漂移：
 
 ```text
-~/Develop/dsh-swarm/
+dsh-swarm/
 ├── DESIGN.md                  # 本设计稿
+├── README.md / README.zh-CN.md # 英文 / 简体中文说明
+├── LICENSE                    # MIT
 ├── package.json               # Bun workspace / scripts
 ├── packages/
 │   ├── protocol/              # 共享协议类型与 Zod schema（请求/响应/事件/车道状态）
 │   ├── plugin/                # 挂在 BSH Host 里的外部 Cordis 插件（BSH/Bun 优先）
 │   │   ├── cordis.patch.yml   # 插件声明 + 专属轻量原生预设 swarm-native
 │   │   ├── scripts/build.ts   # Bun.build 单文件打包到 lib/index.js
+│   │   ├── locale/{en,zh}.json # 插件元信息本地化
+│   │   ├── icon.svg
 │   │   ├── src/
 │   │   │   ├── index.ts       # 插件入口：inject = ['agents','llm','tools','systemPrompt','sessionData']
 │   │   │   ├── host-types.ts  # 纯结构化宿主类型（零非 external @deepseek-ai/* 运行时导入）
+│   │   │   ├── admin-routes.ts # Observatory 管理路由（owner-only）
+│   │   │   ├── client/client.js # 桌面侧边栏观察面板客户端 bundle
 │   │   │   ├── memory-session-data.ts # 纯内存数组型 SessionData（供 createFromData 零落盘运行）
 │   │   │   ├── json-schema.ts # 轻量 JSON Schema 校验器
 │   │   │   ├── structured-output.ts   # 作用域 structured_output 工具与两阶段提交
 │   │   │   ├── lanes.ts       # 分级信号量队列（llm / io-light / search / exec-heavy）
 │   │   │   ├── runner.ts      # SwarmManager：并发池、预设挂载、白名单、护栏与生命周期管理
-│   │   │   └── server.ts      # Bun.serve({ unix }) 0600 路由实现
+│   │   │   └── server.ts      # Bun.serve({ unix }) 0600 /v1/* 路由实现
+│   │   └── test/              # lanes / admin-routes / client-slots / swarm e2e 测试
 │   └── mcp/                   # 极薄 Bun MCP 服务器（js REPL + wait_for_event）
 │       └── src/
 │           ├── index.ts       # MCP stdio 入口
@@ -214,7 +245,7 @@ batch.batchId // 保存 batchId，接着用 wait_for_event 等全部或逐个回
    - `@deepseek-ai/dsh-agent`、`@deepseek-ai/dsh-session`、`@deepseek-ai/dsh-session-data`、`@deepseek-ai/dsh-system-prompt`、`@deepseek-ai/dsh-sandbox-policy`、`@deepseek-ai/dsh-user-approval` **不在** external 白名单中。
    - **落地要求**：`dsh-swarm-plugin` 对白名单外的包**一律只用 `import type`**，运行时全部通过 Cordis `ctx`（`ctx.agents`、`ctx.llm`、`ctx.tools`、`ctx.systemPrompt`、`ctx.sessionData`、`ctx.sandboxPolicy`、`ctx.approval`）调用，确保 AOT 单例不分裂。
 2. **主 Host 纯内存 `ephemeral` 会话与零副作用隔离**
-   - 核实 `ctx.agents.createFromData(data, { mode: 'create', agentOptions, setup })` 在生产路径上只做结构化接口调用（无 `instanceof ArraySessionData` 校验），因此插件内可用 ~80 行实现一个绑定到 `ctx.sessionData` 的轻量数组型 `SessionData`，**彻底跳过 `session-persistence-jsonl` 与 `flock`**。
+   - 核实 `ctx.agents.createFromData(data, { agentOptions, signal, setup })` 在生产路径上只做结构化接口调用（无 `instanceof ArraySessionData` 校验），因此插件内可用 ~80 行实现一个绑定到 `ctx.sessionData` 的轻量数组型 `SessionData`（`MemorySessionData`），**彻底跳过 `session-persistence-jsonl` 与 `flock`**。
    - 核实 `session-controller/src/list.ts` 过滤掉了 `origin === 'subagent'` 与 `origin === 'side'`；且 `session-title` 仅对 `source.kind === 'user'` 触发自动标题 LLM 请求。使用 `source: { kind: 'dsh-swarm' }` 可天然零干扰。
 3. **动态发现路由与模型（公开 API 已确认）**
    - 直接调用 `ctx.llm`（`@deepseek-ai/dsh-llm` 在 external 白名单内）：`ctx.llm.listProviders()`、`await ctx.llm.listModels(provider)`、`ctx.llm.getProviderOrder()`、`await ctx.llm.resolveModelInfo(provider, model)`。
@@ -229,4 +260,5 @@ batch.batchId // 保存 batchId，接着用 wait_for_event 等全部或逐个回
 ### 分阶段落地状态
 - **Phase 1（MVP，纯推理 + 结构化输出集群）**：✅ 已完成并真机验证。
 - **Phase 2（工具 + 车道限流 + 沙箱 + `swarm-native` 预设）**：✅ 已完成并真机验证。
-- **Phase 3（可选扩展）**：按需演进——隔离模式一键拉起无头 BSH、BSH 桌面观测/控流面板（UI）、以及未来可选的 `ReplEngine`（jillclimb）或独立 `dsh-ptc-runtime-jillclimb` 组合。
+- **Phase 3（Swarm Observatory 桌面面板 + 热车道调控 + 落盘历史管理）**：✅ 已实现——左侧栏全局面板与活跃角标、车道热更新、紧急取消/释放、清空已释放历史、MCP 接入片段、owner-only 管理路由。
+- **Phase 4（可选扩展）**：按需演进——隔离模式一键拉起无头 BSH、以及未来可选的 `ReplEngine`（jillclimb）或独立 `dsh-ptc-runtime-jillclimb` 组合。

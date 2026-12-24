@@ -1,4 +1,10 @@
 node_modules
 packages/plugin/lib
+dist/
+coverage/
+*.tsbuildinfo
+.env*
+*.tgz
+*.sock
 *.log
 .DS_Store

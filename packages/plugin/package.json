@@ -4,6 +4,16 @@
   "private": true,
   "type": "module",
   "description": "Lightweight swarm orchestration bridge plugin for BeepSeek Harness / DeepSeek Harness.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiehaibin18/dsh-swarm.git",
+    "directory": "packages/plugin"
+  },
+  "homepage": "https://github.com/xiehaibin18/dsh-swarm#readme",
+  "bugs": {
+    "url": "https://github.com/xiehaibin18/dsh-swarm/issues"
+  },
   "main": "./lib/index.js",
   "exports": {
     ".": "./lib/index.js",

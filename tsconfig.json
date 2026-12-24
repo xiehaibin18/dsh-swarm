@@ -12,7 +12,6 @@
     "packages/protocol/src/**/*.ts",
     "packages/plugin/src/**/*.ts",
     "packages/plugin/test/**/*.ts",
-    "packages/mcp/src/**/*.ts",
-    "packages/mcp/test/**/*.ts"
+    "packages/mcp/src/**/*.ts"
   ]
 }

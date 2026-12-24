@@ -17,7 +17,8 @@ window.__ModuleLoader__.load({
       search: 'laneSearch',
       'exec-heavy': 'laneExecHeavy',
     };
-    const MCP_ENTRY = '/Users/herbin/Develop/dsh-swarm/packages/mcp/src/index.ts';
+    /** Fallback used when the plugin cannot resolve the sibling MCP entry at runtime. */
+    const MCP_ENTRY_PLACEHOLDER = '<path-to-dsh-swarm>/packages/mcp/src/index.ts';
     const POLL_ACTIVE_MS = 2500;
     const POLL_IDLE_MS = 8000;
     /** The left-sidebar global panel id shared by the main panel, its icon, and its badge. */
@@ -130,6 +131,7 @@ window.__ModuleLoader__.load({
         confirmClearHistory: '确定从看板移除全部已释放的历史记录？（已落盘的会话文件不会被删除）',
         clearedHistoryCount: '已清空 {count} 条历史记录',
         nothingAffected: '没有需要处理的任务。',
+        statusRequestFailed: '状态请求失败',
         errorPrefix: '操作失败：',
         unknownError: '未知错误',
       },
@@ -236,6 +238,7 @@ window.__ModuleLoader__.load({
         confirmClearHistory: 'Remove all disposed runs from this view? Saved session logs on disk will not be deleted.',
         clearedHistoryCount: 'Cleared {count} history record(s)',
         nothingAffected: 'Nothing needed attention.',
+        statusRequestFailed: 'Status request failed.',
         errorPrefix: 'Action failed: ',
         unknownError: 'Unknown error',
       },
@@ -299,14 +302,14 @@ window.__ModuleLoader__.load({
       return input + output > 0 ? input + output : null;
     }
 
-    function buildMcpJson(socketPath) {
+    function buildMcpJson(socketPath, mcpEntryPath) {
       return JSON.stringify(
         {
           mcpServers: {
             dsh_swarm: {
               command: 'bun',
-              args: [MCP_ENTRY],
-              env: { DSH_SWARM_SOCKET: socketPath || '' },
+              args: [mcpEntryPath || MCP_ENTRY_PLACEHOLDER],
+              ...(socketPath ? { env: { DSH_SWARM_SOCKET: socketPath } } : {}),
             },
           },
         },
@@ -327,6 +330,7 @@ window.__ModuleLoader__.load({
       let bgTimer = null;
       let bgInFlight = false;
       let primaryActive = false;
+      let errorFallback = () => '';
 
       const emit = () => {
         for (const listener of Array.from(listeners)) {
@@ -369,7 +373,7 @@ window.__ModuleLoader__.load({
           const data = await apiFetch(ADMIN_STATUS, { method: 'GET' });
           setStatus(data, null);
         } catch (err) {
-          setStatus(undefined, errorMessage(err) || 'status request failed');
+          setStatus(undefined, errorMessage(err) || errorFallback());
         } finally {
           bgInFlight = false;
         }
@@ -436,7 +440,11 @@ window.__ModuleLoader__.load({
         }
       };
 
-      return { getSnapshot, subscribe, setStatus, fetchNow, retainBackground, setPrimaryActive };
+      const setErrorFallback = (fn) => {
+        if (typeof fn === 'function') errorFallback = fn;
+      };
+
+      return { getSnapshot, subscribe, setStatus, fetchNow, retainBackground, setPrimaryActive, setErrorFallback };
     }
 
     const statusStore = createStatusStore();
@@ -469,8 +477,8 @@ window.__ModuleLoader__.load({
       return [copiedKey, copy];
     }
 
-    function McpSetupSection({ t, socketPath, copied, onCopy }) {
-      const mcpJson = buildMcpJson(socketPath);
+    function McpSetupSection({ t, socketPath, mcpEntryPath, copied, onCopy }) {
+      const mcpJson = buildMcpJson(socketPath, mcpEntryPath);
       return h(
         'section',
         { style: styles.card },
@@ -801,6 +809,7 @@ window.__ModuleLoader__.load({
         h(McpSetupSection, {
           t,
           socketPath: status && status.socketPath,
+          mcpEntryPath: status && status.mcpEntryPath,
           copied: copiedKey === 'mcp',
           onCopy: (json) => void copyText('mcp', json),
         }),
@@ -1224,7 +1233,7 @@ window.__ModuleLoader__.load({
           0,
         ) + standalone.filter((r) => r && r.disposed).length;
       const totals = status.totals || {};
-      const mcpJson = buildMcpJson(status.socketPath);
+      const mcpJson = buildMcpJson(status.socketPath, status.mcpEntryPath);
 
       return h(
         'div',
@@ -1476,6 +1485,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register('dshSwarm', DICT));
         const tBound = ctx.locale.bind ? ctx.locale.bind('dshSwarm') : (key) => DICT.zh[key] || key;
+        statusStore.setErrorFallback(() => tBound('statusRequestFailed'));
         const resolveOpenPanel = () => {
           const layout = ctx.get ? ctx.get('layout') : ctx.layout;
           if (layout && typeof layout.selectPanel === 'function') {

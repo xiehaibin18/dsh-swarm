@@ -1,0 +1,229 @@
+# dsh-swarm
+
+[English](./README.md) | 简体中文
+
+**dsh-swarm** 是面向 **DeepSeek Harness（DSH）** 与 **BeepSeek Harness（BSH）** 的轻量级集群智能体桥接系统。它让支持 MCP 的 Agent（例如 Antigravity）在运行中的 DSH/BSH 宿主内并行派出大量模型工作者，按工具类型分级限流，收集严格符合 JSON Schema 的结构化结果，并可在桌面侧边栏面板中实时观测与调控整个集群。
+
+本仓库是一个 Bun workspace，包含三个包、一份 Agent 技能文档和设计说明。
+
+## 总体架构
+
+```text
+MCP 客户端（例如 Antigravity）
+        │  stdio：工具 `js` 与 `wait_for_event`
+        ▼
+dsh-swarm-mcp-server         packages/mcp
+        │  通过 0600 Unix Domain Socket 传输 HTTP + JSON
+        ▼
+dsh-swarm-plugin             packages/plugin（宿主内的外部 Cordis 插件）
+  ├─ SwarmManager            run/batch 并发池、事件、等待者与生命周期
+  ├─ LaneScheduler           llm · io-light · search · exec-heavy
+  ├─ admin routes            /api/dsh-swarm/admin/*（仅 owner 可访问的 Web 路由）
+  └─ client bundle           桌面侧边栏 Observatory 面板（Web UI）
+```
+
+### 包与文件
+
+| 路径 | 包名 | 作用 |
+|---|---|---|
+| `packages/protocol` | `@herbin/dsh-swarm-protocol` | 共享的 Zod schema 与 TypeScript 类型（`exports["."] = ./src/index.ts`）。定义请求/响应契约、run/batch 快照、事件、车道名称、工具预设档位、`wait_input`、REPL 方法、`DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock"`、`DEFAULT_MAX_STEPS_BY_PROFILE` 以及 `MAX_STEPS_LIMIT = 200`。 |
+| `packages/plugin` | `dsh-swarm-plugin` | 挂载在 DSH/BSH 宿主中的外部 Cordis 插件，声明 `inject = ["agents", "llm", "tools", "systemPrompt", "sessionData"]`。负责 `0600` Unix Socket 服务、`SwarmManager`、分级车道调度、作用域 `structured_output`、纯内存 `MemorySessionData`、仅 owner 可访问的管理路由以及 Observatory Web 客户端。 |
+| `packages/mcp` | `dsh-swarm-mcp-server` | 极薄的 Bun MCP stdio 服务器，只暴露 `js`（注入冻结 `swarm` 对象的持久化 QuickJS-WASI REPL）与 `wait_for_event` 两个工具。 |
+| `skills/dsh-swarm/SKILL.md` | — | 面向 Agent 的 `dsh_swarm` MCP 使用指南。 |
+| `DESIGN.md` | — | 架构设计说明、宿主集成核验结论与路线图。 |
+
+**插件导出**（`packages/plugin/package.json`）：`"." → ./lib/index.js`、`"./client" → ./lib/client.js`、`"./locale/*.json" → ./locale/*.json`、`"./icon" → ./icon.svg`；`dsh.bundle.patch` 指向 `./cordis.patch.yml`，`dsh.client.platform` 为 `"web"`，`main` 为 `./lib/index.js`。`cordis.patch.yml` 声明 `dsh-swarm` 插件以及极简的 `swarm-native` Agent 预设（`@deepseek-ai/dsh-tool-registry-native`、`dsh-tool-fs`、`dsh-tool-fs-search`、按平台启用的 `dsh-tool-bash`/`dsh-tool-pwsh`、`dsh-tool-web`），不含任何 PTC 子进程。
+
+## 环境要求
+
+- **运行时**：Bun（workspace 脚本、`Bun.serve`、`Bun.build`、`bun test`）。宿主传输使用 Unix Domain Socket，请在 macOS 或 Linux 上运行宿主。
+- **宿主**：运行中的 DSH 或 BSH 宿主，需实现 `dsh-swarm-plugin` 使用的 Cordis 外部插件契约：
+  - `ctx` 上的服务：`agents`（`create`，可选 `createFromData`）、`llm`（`listProviders`、`listModels`，可选 `getProviderOrder`）、可选 `sessionData`、可选 `agentPresets.mount`、可选 `agentDefaultModel`、可选 `webServer`（仅 Observatory 管理路由需要）；
+  - `setup(agentCtx, agent)` 中的 Agent 上下文：`tools`（`register`、`restrict`、`guard`，可选 `getAll`）、`systemPrompt`（`section`，可选 `suppressRuntimeContext`）、`get`、`on`；
+  - 钩子：`tools/execute`、`tools/post-execute`、`tools/result`、`agent/pre-step`、`session/event`，以及用于 `dsp/mute-session` 的可选 `ctx.emit`。
+- **模型路由**：宿主中至少配置了一个 LLM provider/model，或提供 `agentDefaultModel` 服务。run 可省略 `provider` 与 `model`，此时自动解析为宿主默认值或首个可用 provider/model。
+- **依赖**：`zod ^4.0.0`、`@modelcontextprotocol/sdk 1.32.0`、`quickjs-wasi 3.6.2`；开发工具为 `@types/bun ^1.4.0` 与 `typescript ^5.8.3`。
+
+**兼容性**：插件面向共享的 Cordis 风格 DSH/BSH 宿主契约，主要验证目标为 BeepSeek Harness（BSH，桌面/Web AOT 宿主）。只要 DSH 宿主提供上述服务与钩子，即可加载同一个外部插件。`packages/plugin/src/host-types.ts` 中的宿主契约全部为纯类型声明，插件不在运行时导入任何 `@deepseek-ai/*` 代码，所有宿主单例均通过 `ctx` 解析。
+
+## 安装、构建与测试
+
+在仓库根目录执行：
+
+```sh
+bun install
+bun run typecheck       # tsc --noEmit（protocol、plugin 源码/测试、mcp 源码）
+bun run test            # bun test --max-concurrency 1
+bun run build:plugin    # bun run --cwd packages/plugin build
+```
+
+- `bun run build:plugin` 调用 `packages/plugin/scripts/build.ts`（即该包的 `bun run build`）：使用 `sourcemap: "none"` 将 `src/index.ts` 打包为 `lib/index.js`（不嵌入本机路径），并把 `src/client/client.js` 复制为 `lib/client.js`。`lib/` 已被 git 忽略。
+- `packages/mcp` 提供 `bun run start` → `bun src/index.ts`。
+- 测试位于 `packages/plugin/test`：`lanes.test.ts`（信号量车道、取消即时移出、排队超时）、`admin-routes.test.ts`（owner 鉴权、status/lanes/cancel/dispose/clear-history、热更新车道唤醒）、`client-slots.test.ts`（客户端 bundle 槽位与词典注册）以及 `swarm.e2e.test.ts`（插件 UDS + `SwarmClient` + QuickJS REPL、落盘与纯内存模式、结构化输出、车道限流、`maxSteps`、追问/取消/释放、清空历史）。
+
+## 快速开始
+
+1. 安装依赖并构建插件（`bun install && bun run build:plugin`）。
+2. 在 DSH/BSH 宿主中以外部插件方式加载 `dsh-swarm-plugin`（通过 `cordis.patch.yml` 与宿主的插件 bundle 机制）。插件默认监听 `~/.dsh/swarm.sock`。
+3. 在 MCP 客户端中配置 `packages/mcp/src/index.ts`：
+
+```json
+{
+  "mcpServers": {
+    "dsh_swarm": {
+      "command": "bun",
+      "args": ["/path/to/dsh-swarm/packages/mcp/src/index.ts"],
+      "env": {
+        "DSH_SWARM_SOCKET": "/path/to/swarm.sock"
+      }
+    }
+  }
+}
+```
+
+请将 `/path/to/dsh-swarm` 替换为你机器上的仓库检出路径。`env` 段可省略：插件与 MCP 客户端的 `DSH_SWARM_SOCKET` 默认均为 `~/.dsh/swarm.sock`（`join(homedir(), ".dsh/swarm.sock")`）。若显式设置，请确保插件与 MCP 服务器指向同一个 socket 路径。在桌面 Observatory 中，**MCP 快速接入**卡片会自动生成这段 JSON：插件在运行时解析同仓的 MCP 入口，并通过 `/api/dsh-swarm/admin/status` 的 `mcpEntryPath` 返回；若仓库未同机部署，则回退到占位路径 `<path-to-dsh-swarm>/packages/mcp/src/index.ts`。
+
+### 隔离模式（独立无头宿主）
+
+默认情况下 MCP 服务器连接常驻桌面宿主（`~/.dsh/swarm.sock`），集群工作者直接复用其 provider、模型与凭据。若需隔离高风险批量任务，或在重启主宿主期间继续测试，可再启动一个加载同款插件的独立无头 DSH/BSH 实例，并把 MCP 服务器的 `DSH_SWARM_SOCKET` 指向该实例的 socket（或向 `SwarmClient` 传入 `socketPath`）。协议与 MCP 代码无需任何改动。
+
+## 运行模式与持久化
+
+- **默认落盘持久化**（`ephemeral: false`）：run 由宿主保存；隐藏 run 创建时带 `origin: "side"`，因此不会出现在桌面侧边栏的会话列表/搜索中，但仍可在 Swarm Observatory 中一键 **查看会话** 复盘完整轨迹。传入 `visible: true` 可省略 `origin`，让会话直接出现在桌面侧边栏。隐藏 run 还会发出 `dsp/mute-session` 事件，避免桌面端弹出完成横幅或未读角标。
+- **按需纯内存**（`ephemeral: true`）：run 通过 `ctx.agents.createFromData` 使用 `MemorySessionData` —— 零磁盘 I/O、不写 JSONL 会话文件，header 仍带 `origin: "side"`。工具输出会被截断到 64,000 字符以保护宿主堆内存。进入终态后，内存句柄会在空闲 TTL（默认 10 分钟，可通过 `ephemeralTtlMs` 配置）到期或 `dispose` 时释放；已释放的纯内存会话不能再打开。
+- **公共会话元数据**：每个 run 都会追加 `approval/policy`（`{ policy: "never", source: "delegation" }`）、`sandbox/mode`（`workspace` 档位为 `workspace-write`，其余为 `read-only`）以及 `plugin:dsh-swarm/meta`（`runId`、可选 `batchId`/`label`、`profile`、`ephemeral`、`createdAt`）。用户消息使用 `source: { kind: "dsh-swarm" }`，避免触发桌面端自动标题生成等副作用。
+- **限制**：`timeoutMs` 默认 300,000 ms（范围 1,000–1,800,000）；`maxSteps` 按档位默认 12 / 24 / 40，硬上限 200（`MAX_STEPS_LIMIT`）。超出 `maxSteps` 会将该 run 标记为失败并取消 Agent。
+- **历史记录**：已释放（disposed）的 run 会短暂保留在看板历史中，可通过 `POST /api/dsh-swarm/admin/clear-history` 清除（同时移除随之变空的 batch）。已落盘的会话文件永远不会被删除。`dispose` 只释放活跃句柄；落盘 run 仍可在宿主中查看。
+
+## 工具预设档位
+
+`profile` 默认为 `"none"`。档位决定挂载的工具、沙箱模式与默认 `maxSteps`。
+
+| 档位 | 默认 `maxSteps` | 允许的工具 | 沙箱 | 说明 |
+|---|---|---|---|---|
+| `none` | 12 | 无 | `read-only` | 抑制运行时上下文，仅注入极简的 `complete` 系统提示词（约 350 input tokens）；最适合纯推理、抽取与 JSON Schema 任务，成本最低。 |
+| `readonly` | 24 | `read`, `read_image`, `grep`, `glob` | `read-only` | 挂载 `swarm-native` 预设，并把继承的工具集裁剪到白名单。 |
+| `workspace` | 40 | `read`, `read_image`, `grep`, `glob`, `edit`, `write`, `apply_patch`, `str_replace_editor`, `bash` | `workspace-write` | 挂载 `swarm-native`；请传入 `cwd` 指定工作区根目录。`bash` 为非持久化沙箱工具。 |
+
+`allowTools: string[]` 可覆盖档位白名单（当宿主提供 `getAll()` 时，再与实际可用工具取交集）。上表之外的编排类与交互类工具保持屏蔽。
+
+传入 `schema`（JSON Schema 对象）时，会在 Agent 上下文注册作用域 `structured_output` 工具并由内置校验器校验；最终答案必须来自一次合法的 `structured_output` 调用，该调用会结束当前轮次。未调用即结束的 run 会被判为失败。
+
+## 资源车道
+
+集群工作者的工具调用会被每 Agent 的 `tools/execute` 中间件包裹，并路由到全局信号量车道。人类桌面会话完全不受影响。
+
+| 车道 | 归类的工具 | 默认上限 |
+|---|---|---|
+| `llm` | 集群 run 启动 / 追问轮次准入（租约占用至该轮次结束） | 16 |
+| `io-light` | `read`、`read_image`、`web_fetch` | 8 |
+| `search` | `grep`、`glob`、`web_search` | 2 |
+| `exec-heavy` | `bash`、`pwsh`、`write`、`edit`、`apply_patch`、`str_replace_editor` 以及任何未知工具 | 1 |
+
+- `structured_output` 不经过车道。
+- `llm` 车道租约从 Agent 启动一直占用到该轮次结束（`whenIdle()`），因此即使批次 `concurrency` 更高，它同时也会限制并发活跃的集群轮次（批次并发上限为 32）。
+- 车道上限为 1～64 的整数，可在运行时通过 Observatory UI 或 `POST /api/dsh-swarm/admin/lanes` 调整；提高上限会立即唤醒排队中的等待者。
+- 排队中的工具调用会响应 run 的 `AbortSignal`，因此取消 run 会立刻把等待者移出队列，且不会执行工具函数。
+- 排队超时默认 120,000 ms（`queueTimeoutMs`），与 run 超时及工具执行耗时相互独立。
+
+## 协议端点（Unix Domain Socket）
+
+传输：`Bun.serve({ unix: socketPath })`，JSON 请求体，socket 权限 `0600`，所有路由以 `/v1` 为前缀。
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /v1/health` | 返回宿主 `pid`、`rssBytes`、`socketPath`、`activeRuns`、`trackedRuns`、`trackedBatches` 与各车道状态。 |
+| `GET /v1/models` | 宿主 LLM 服务当前可用的 provider 与 model。 |
+| `POST /v1/runs` | 创建单个 run（201）。请求体为 `create_run_input`：`prompt` 必填；可选 `provider`、`model`、`reasoningEffort`、`maxTokens`、`system`、`label`、`profile`、`allowTools`、`schema`、`cwd`、`maxSteps`、`timeoutMs`、`ephemeral`、`visible`。 |
+| `GET /v1/runs/:id` | 返回 `RunSnapshot`：`runId`、`batchId`、`sessionId`、`label`、`provider`、`model`、`profile`、`ephemeral`、`status`（`queued` \| `running` \| `completed` \| `failed` \| `cancelled`）、`steps`、时间戳、`text`、`structured?`、`usage?`、`error`、`disposed`。 |
+| `POST /v1/runs/:id/send` | 对仍存活且未释放的 run 发送 `{ prompt, mode?: "followup" \| "steer" }`。 |
+| `POST /v1/batches` | 创建批次（201）。请求体：`{ tasks: create_run_input[], concurrency?: 1..32（默认 8）, label? }`。返回 `BatchSnapshot`（`batchId`、各类计数、`runIds`、`runs`、`done`）。 |
+| `GET /v1/batches/:id` | 返回当前 `BatchSnapshot`。 |
+| `POST /v1/wait` | 长轮询：`{ ids? \| batchId?, mode?: "any" \| "all"（默认 "any"）, after?, wakeOn?: ["tool_started","tool_finished"], timeoutMs?: 0..1800000（默认 50000） }`。返回 `wokeReason`（`event` \| `terminal` \| `all_terminal` \| `timeout`）、`cursor`、`events`、`runs`、`allDone` 与 `nextCall`（全部目标终态时为 `null`）。 |
+| `POST /v1/cancel` | `{ runId? \| batchId?, reason? }`；中止活跃 run 并即时移出排队中的工具调用。 |
+| `POST /v1/dispose` | `{ runId? \| batchId? }`；释放 Agent 句柄与内存。 |
+
+事件类型（均带单调递增 `seq`）：`run_started`、`tool_started`、`tool_finished`、`turn_completed`、`run_failed`、`run_cancelled`。工具事件包含 `toolName`、`lane`、`queuedMs`，结束时附带 `durationMs`/`isError`；`turn_completed` 携带 `text`、可选 `structured`、`steps`、`usage` 与 `durationMs`。
+
+### 管理路由（宿主 Web 服务器，仅 owner 可访问）
+
+宿主暴露 `webServer` 时，插件注册 `auth: "required"` 的精确路由；非 owner 主体返回 `403`，错误的 HTTP 方法返回 `405`。请求体上限 64 KiB。
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /api/dsh-swarm/admin/status` | 返回观测快照：`listening`、`socketPath`、`pid`、`rssBytes`、`activeRuns`、`trackedRuns`、`trackedBatches`、`lanes`、`totals`、`batches`、`standaloneRuns`（每个 run 额外含 `lastTool`、`lastToolLane`），并附带可选的 `mcpEntryPath` —— 运行时按模块旁的 `../../mcp/src/index.ts` 探测，文件不存在时省略该字段。 |
+| `POST /api/dsh-swarm/admin/lanes` | 热更新 `llm`、`io-light`、`search`、`exec-heavy` 任一上限（1–64 的整数）；返回 `{ lanes }`。 |
+| `POST /api/dsh-swarm/admin/cancel` | `{ all?: true }` 或 `{ runId? \| batchId?, reason? }`；返回 `{ cancelledRunIds }`。 |
+| `POST /api/dsh-swarm/admin/dispose` | `{ all?: true }` 或 `{ runId? \| batchId? }`；返回 `{ disposedRunIds }`。 |
+| `POST /api/dsh-swarm/admin/clear-history` | 从看板移除已释放的 run 及随之变空的批次；返回 `{ ok: true, clearedRunIds, clearedBatchIds }`。 |
+
+## Swarm Observatory 面板
+
+`packages/plugin/src/client/client.js` 以模块 id `dsh-swarm-plugin` 注册桌面 Web 客户端 bundle，并注入 `slots` 与 `locale`：
+
+- `main` 面板（`key: "dsh-swarm"`）：全高的 **Swarm Observatory**。
+- `sidebar.panellist`（`id: "dsh-swarm"`，`order: 20`）：左侧栏字形图标（`SwarmPanelIcon`，内联 SVG）与本地化标签。
+- `sidebar.panellist.trailing`：由共享状态 store 驱动的活跃任务角标。
+- `plugins.bundle.config`（`key: "dsh-swarm-plugin"`）：可打开独立面板的紧凑设置卡片。
+
+内置 `zh` 与 `en` 两套 `dshSwarm` 词典。面板展示 socket 路径、宿主 PID/RSS、活跃与跟踪计数、累计 Token、带 1–64 可编辑上限与 **保存上限** 的车道占用进度条、可折叠的实时批次（进度与每个 run 的元数据）与独立任务、按 run/按批次的 **取消** 与 **释放**、应急 **取消全部** / **释放全部**、**清空已释放历史**、落盘 run 的 **查看会话**，以及 **MCP 快速接入** 片段。自动刷新在存在活跃任务时每 2.5 s 轮询、空闲时每 8 s 轮询；左侧栏角标仅在主视图未自行轮询时后台轮询（活跃 4 s / 空闲 10 s）。插件另附 `locale/en.json` 与 `locale/zh.json` 元数据（标题/描述）供宿主插件列表展示。
+
+## MCP 工具与 `swarm` REPL
+
+MCP 服务器通过 stdio 暴露两个工具：
+
+- **`js`** —— 持久化 QuickJS-WASI REPL（内存上限 48 MiB），注入冻结的全局 `swarm` 对象。每次调用返回最后一个表达式的值。单次求值 45 s 超时；超时会重置绑定并返回 `evaluationTimeout` 提示，下一次调用获得新的 REPL。REPL 内只有 `swarm` 可用（无文件系统、shell、`fetch` 或 import）。为避免重复声明错误，请把片段包在 `{ ... }` 块中，或赋值到 `globalThis.<name>`。
+- **`wait_for_event`** —— 独立于 `js` 队列的可续期长轮询工具。输入 schema 为 `wait_input`（`ids` 或 `batchId`、`mode` 为 `"any"`/`"all"`、`after` 游标、`wakeOn`、`timeoutMs` 默认 50 s、最大 30 分钟）。返回结构化内容（`wokeReason`、`cursor`、`events`、`runs`、`allDone`、`nextCall`）；按 `nextCall.arguments` 继续等待即可。
+
+`swarm` REPL 方法（`repl_methods`）：
+
+| 方法 | 说明 |
+|---|---|
+| `help(method?)` | 列出全部方法，或查看某个方法的用法。 |
+| `health()` | 宿主健康状态、活跃 run 数与车道占用。 |
+| `models()` | 可用的 provider 与 model。 |
+| `spawn(input)` | 后台启动一个 run，并返回其 `RunSnapshot`。 |
+| `run(input)` | 启动一个 run，并在 `js` 内同步等待（上限 35 s）直到拿到最终快照。 |
+| `batch(tasks, { concurrency?, label? }?)` | 启动一个批次；返回包含 `batchId` 与 `runIds` 的 `BatchSnapshot`。 |
+| `wait(waitInput)` | 在 `js` 内短等待（上限 35 s）；更长等待请改用 `wait_for_event`。 |
+| `result(runId)` | 获取单个 run 的当前 `RunSnapshot`。 |
+| `results(batchId)` | 获取当前 `BatchSnapshot` 及全部 run 快照。 |
+| `send(runId, prompt, { mode? }?)` | 向存活 run 追加 `followup` 或 `steer` 轮次。 |
+| `cancel(id, reason?)` | 取消 `runId` 或 `batchId`（`batch_` 前缀表示按批次处理）。 |
+| `dispose(id)` | 释放 `runId` 或 `batchId`，回收其内存中的 Agent 作用域。 |
+
+示例：
+
+```js
+const b = await swarm.batch(
+  targets.map((dir) => ({
+    provider: "deepseek-gateway",
+    model: "deepseek-chat",
+    profile: "readonly",
+    cwd: "/abs/path/to/repo",
+    prompt: `审计 ${dir} 并汇总发现。`,
+  })),
+  { concurrency: 8, label: "repo-audit" },
+);
+globalThis.auditBatch = b.batchId;
+({ batchId: b.batchId, runIds: b.runIds });
+```
+
+随后用 `wait_for_event`（`{ "batchId": "...", "mode": "all", "timeoutMs": 50000 }`）等待，用 `swarm.results(batchId)` 查看结果，完成后调用 `swarm.dispose(batchId)`。
+
+## 插件配置
+
+`packages/plugin/src/index.ts` 中的 `apply(ctx, config)` 支持：
+
+| 配置项 | 类型 | 默认值 |
+|---|---|---|
+| `socketPath` | `string` | `process.env.DSH_SWARM_SOCKET` 或 `~/.dsh/swarm.sock` |
+| `laneLimits` | `Partial<{ llm, "io-light", search, "exec-heavy" }>` | 16 / 8 / 2 / 1 |
+| `ephemeralTtlMs` | `number` | 600000（10 分钟） |
+| `queueTimeoutMs` | `number` | 120000 |
+
+环境变量：`DSH_SWARM_SOCKET` 会同时覆盖插件与 `SwarmClient` 的默认 socket 路径；MCP 客户端优先使用 `SwarmClientOptions.socketPath`。socket 文件权限为 `0600`（父目录 `0700`），关停时会被删除。
+
+## 许可证
+
+MIT © 2026 xiehaibin18。详见 [LICENSE](./LICENSE)。

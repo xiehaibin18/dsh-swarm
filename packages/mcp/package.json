@@ -2,6 +2,17 @@
   "name": "dsh-swarm-mcp-server",
   "version": "0.1.0",
   "private": true,
+  "description": "Thin Bun MCP stdio server for dsh-swarm: persistent QuickJS-WASI `js` REPL and standalone `wait_for_event` observer.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiehaibin18/dsh-swarm.git",
+    "directory": "packages/mcp"
+  },
+  "homepage": "https://github.com/xiehaibin18/dsh-swarm#readme",
+  "bugs": {
+    "url": "https://github.com/xiehaibin18/dsh-swarm/issues"
+  },
   "type": "module",
   "scripts": {
     "start": "bun src/index.ts"

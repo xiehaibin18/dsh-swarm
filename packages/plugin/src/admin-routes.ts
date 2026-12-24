@@ -1,4 +1,7 @@
+import { existsSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z, ZodError } from "zod";
 import { error_message } from "@herbin/dsh-swarm-protocol";
 import type { HostPeer, HostWebServer } from "./host-types.ts";
@@ -11,6 +14,22 @@ export const ADMIN_DISPOSE_PATH = "/api/dsh-swarm/admin/dispose";
 export const ADMIN_CLEAR_HISTORY_PATH = "/api/dsh-swarm/admin/clear-history";
 
 const MAX_BODY_BYTES = 64 * 1024;
+
+/**
+ * Resolve the sibling MCP stdio entry point relative to this module at runtime.
+ * Returns undefined when the plugin is deployed without the monorepo's
+ * `packages/mcp` checkout, so the dashboard can fall back to a neutral
+ * placeholder instead of embedding a machine-specific path.
+ */
+export function resolve_mcp_entry_path(): string | undefined {
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const candidate = resolve(here, "../../mcp/src/index.ts");
+    return existsSync(candidate) ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 const lane_limit_schema = z.number().int().min(1).max(64).optional();
 
@@ -125,7 +144,11 @@ export function register_admin_routes(webServer: HostWebServer, manager: SwarmMa
       send_json(res, 405, { code: "method_not_allowed", message: "Use GET for the admin status route." });
       return;
     }
-    send_json(res, 200, manager.get_observatory_snapshot());
+    const mcpEntryPath = resolve_mcp_entry_path();
+    send_json(res, 200, {
+      ...manager.get_observatory_snapshot(),
+      ...(mcpEntryPath !== undefined ? { mcpEntryPath } : {}),
+    });
   });
 
   route(ADMIN_LANES_PATH, async (req, res, peer) => {

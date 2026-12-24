@@ -2,6 +2,16 @@
   "name": "dsh-swarm",
   "version": "0.1.0",
   "private": true,
+  "description": "Swarm orchestration bridge for DeepSeek Harness (DSH) and BeepSeek Harness (BSH): shared protocol, Cordis host plugin, thin MCP server, and agent skill.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiehaibin18/dsh-swarm.git"
+  },
+  "homepage": "https://github.com/xiehaibin18/dsh-swarm#readme",
+  "bugs": {
+    "url": "https://github.com/xiehaibin18/dsh-swarm/issues"
+  },
   "type": "module",
   "workspaces": [
     "packages/*"
