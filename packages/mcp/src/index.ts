@@ -1,4 +1,11 @@
-import { error_message, wait_input } from "@herbin/dsh-swarm-protocol";
+import {
+  build_js_tool_description,
+  build_wait_tool_description,
+  error_message,
+  MCP_SWARM_TOOL_NAMES,
+  wait_input,
+} from "@herbin/dsh-swarm-protocol";
+import { format_repl_value } from "@herbin/dsh-swarm-repl";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -11,19 +18,21 @@ const repl = await open_swarm_repl(client);
 const server = new McpServer({ name: "dsh-swarm-mcp", version: "0.1.0" });
 
 server.registerTool(
-  "js",
+  MCP_SWARM_TOOL_NAMES.js,
   {
-    description:
-      "Persistent JavaScript REPL for local DSH/BSH swarm orchestration. Start with await swarm.help(). Each call returns the last expression. Bindings persist until the connection closes or a 45 s evaluationTimeout resets them. For long runs or batches, call swarm.spawn / swarm.batch and observe via wait_for_event. Use swarm only; no filesystem, shell or imports.",
+    description: build_js_tool_description(MCP_SWARM_TOOL_NAMES),
     inputSchema: {
       code: z.string().min(1).max(64_000),
     },
   },
   async ({ code }) => {
     try {
-      const value = await repl.evaluate(code);
-      const text = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? "undefined");
-      return { content: [{ type: "text", text }] };
+      const { value, notes } = await repl.evaluate_with_notes(code);
+      const content = [
+        { type: "text" as const, text: format_repl_value(value) },
+        ...notes.map((note) => ({ type: "text" as const, text: note })),
+      ];
+      return { content };
     } catch (error) {
       return { isError: true, content: [{ type: "text", text: error_message(error) }] };
     }
@@ -31,10 +40,9 @@ server.registerTool(
 );
 
 server.registerTool(
-  "wait_for_event",
+  MCP_SWARM_TOOL_NAMES.wait,
   {
-    description:
-      "Wait outside js for one or more swarm runIds or a batchId. Supports mode='any' (wake as each run completes for pipelined aggregation) or mode='all' (wake when every target run is terminal). Optionally set wakeOn to ['tool_started', 'tool_finished']. Follow nextCall.arguments to continue waiting. Default 50 s, maximum 30 min.",
+    description: build_wait_tool_description(MCP_SWARM_TOOL_NAMES),
     inputSchema: wait_input,
     annotations: { readOnlyHint: true },
   },

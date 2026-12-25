@@ -24,6 +24,7 @@
   "files": [
     "lib/index.js",
     "lib/client.js",
+    "lib/quickjs.wasm",
     "locale/*.json",
     "icon.svg",
     "cordis.patch.yml"
@@ -42,5 +43,8 @@
   "dependencies": {
     "@herbin/dsh-swarm-protocol": "workspace:*",
     "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@herbin/dsh-swarm-repl": "workspace:*"
   }
 }

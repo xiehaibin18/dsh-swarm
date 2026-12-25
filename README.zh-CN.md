@@ -2,37 +2,39 @@
 
 [English](./README.md) | 简体中文
 
-**dsh-swarm** 是面向 **DeepSeek Harness（DSH）** 与 **BeepSeek Harness（BSH）** 的轻量级集群智能体桥接系统。它让支持 MCP 的 Agent（例如 Antigravity）在运行中的 DSH/BSH 宿主内并行派出大量模型工作者，按工具类型分级限流，收集严格符合 JSON Schema 的结构化结果，并可在桌面侧边栏面板中实时观测与调控整个集群。
+**dsh-swarm** 是面向 **DeepSeek Harness（DSH）** 与 **BeepSeek Harness（BSH）** 的轻量级集群智能体桥接系统。它同时在 **BSH/DSH 内部会话中提供零 MCP 的原生编码式工具**（`swarm_js` + `swarm_wait`）以及 **面向外部客户端（如 Antigravity / Codex）的 MCP 接口**（`js` + `wait_for_event`），两者共享同一套持久化 QuickJS-WASI REPL 与**渐进式披露指引**（首次调用 `swarm.health()` / `swarm.models()` 自动附带核心指南，首次使用工具工作者或 `schema` 时按需附带专项提示），无需为每个 harness 单独维护 skill。
 
-本仓库是一个 Bun workspace，包含三个包、一份 Agent 技能文档和设计说明。
+本仓库是一个 Bun workspace，包含四个包、一份可选 Agent 技能文档和设计说明。
 
 ## 总体架构
 
 ```text
-MCP 客户端（例如 Antigravity）
-        │  stdio：工具 `js` 与 `wait_for_event`
-        ▼
-dsh-swarm-mcp-server         packages/mcp
-        │  通过 0600 Unix Domain Socket 传输 HTTP + JSON
-        ▼
-dsh-swarm-plugin             packages/plugin（宿主内的外部 Cordis 插件）
-  ├─ SwarmManager            run/batch 并发池、事件、等待者与生命周期
-  ├─ LaneScheduler           llm · io-light · search · exec-heavy
-  ├─ admin routes            /api/dsh-swarm/admin/*（仅 owner 可访问的 Web 路由）
-  └─ client bundle           桌面侧边栏 Observatory 面板（Web UI）
+外部 MCP 客户端（Antigravity / Codex）          BSH / DSH 内部会话
+        │  stdio：`js` 与 `wait_for_event`               │  进程内直连：`swarm_js` 与 `swarm_wait`
+        ▼                                                │  （按会话隔离的 QuickJS REPL + 渐进式指引）
+dsh-swarm-mcp-server        packages/mcp                 │
+        │  通过 0600 UDS 传输 HTTP + JSON                 │
+        ▼                                                ▼
+dsh-swarm-plugin            packages/plugin（宿主内的外部 Cordis 插件）
+  ├─ native tools           `swarm_js` + `swarm_wait`（内存直连 SwarmManager，零子进程）
+  ├─ SwarmManager           run/batch 并发池、事件、等待者与生命周期
+  ├─ LaneScheduler          llm · io-light · search · exec-heavy
+  ├─ admin routes           /api/dsh-swarm/admin/*（仅 owner 可访问的 Web 路由）
+  └─ client bundle          桌面侧边栏 Observatory 面板（Web UI）
 ```
 
 ### 包与文件
 
 | 路径 | 包名 | 作用 |
 |---|---|---|
-| `packages/protocol` | `@herbin/dsh-swarm-protocol` | 共享的 Zod schema 与 TypeScript 类型（`exports["."] = ./src/index.ts`）。定义请求/响应契约、run/batch 快照（含实时 `steps`、`toolCalls`、`toolErrors`、`lastTool`、`waitingLane`、`waitingMs`、`elapsedMs`、`idleMs`）、事件、车道名称、工具预设档位、`wait_input`、REPL 方法以及 `DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock"`。 |
-| `packages/plugin` | `dsh-swarm-plugin` | 挂载在 DSH/BSH 宿主中的外部 Cordis 插件，声明 `inject = ["agents", "llm", "tools", "systemPrompt", "sessionData"]`。负责 `0600` Unix Socket 服务、`SwarmManager`、分级车道调度、作用域 `structured_output`、纯内存 `MemorySessionData`、仅 owner 可访问的管理路由以及 Observatory Web 客户端。 |
-| `packages/mcp` | `dsh-swarm-mcp-server` | 极薄的 Bun MCP stdio 服务器，只暴露 `js`（注入冻结 `swarm` 对象的持久化 QuickJS-WASI REPL）与 `wait_for_event` 两个工具。 |
-| `skills/dsh-swarm/SKILL.md` | — | 面向 Agent 的 `dsh_swarm` MCP 使用指南。 |
+| `packages/protocol` | `@herbin/dsh-swarm-protocol` | 共享的 Zod schema、TypeScript 类型、工具描述与渐进式指引引擎（`ProgressiveDisclosureTracker`、核心指南与按需专项提示）。定义请求/响应契约、实时 `RunSnapshot` 遥测（`steps`、`toolCalls`、`toolErrors`、`lastTool`、`waitingLane`、`waitingMs`、`elapsedMs`、`idleMs`）、事件、车道名称、工具预设档位、`wait_input` 以及 `DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock"`。 |
+| `packages/repl` | `@herbin/dsh-swarm-repl` | 共享的 QuickJS-WASI 持久化 REPL 引擎与渐进式披露包装器（`open_swarm_repl`、`create_quickjs_engine_factory`、`format_help_response`），同时供 `packages/plugin`（进程内）与 `packages/mcp`（经由 UDS）复用。 |
+| `packages/plugin` | `dsh-swarm-plugin` | 挂载在 DSH/BSH 宿主中的外部 Cordis 插件，声明 `inject = ["agents", "llm", "tools", "systemPrompt", "sessionData"]`。直接向 BSH 普通会话注册原生工具 `swarm_js` + `swarm_wait`（每会话独立 REPL、防套娃拦截、随会话释放），并负责 `0600` Unix Socket 服务、`SwarmManager`、分级车道调度、作用域 `structured_output`、纯内存 `MemorySessionData`、仅 owner 可访问的管理路由以及 Observatory Web 客户端。 |
+| `packages/mcp` | `dsh-swarm-mcp-server` | 极薄的 Bun MCP stdio 服务器，只暴露 `js`（注入冻结 `swarm` 对象与渐进式指引的持久化 QuickJS-WASI REPL）与 `wait_for_event` 两个工具。 |
+| `skills/dsh-swarm/SKILL.md` | — | 面向外部 MCP 客户端的可选速查技能文档（内置渐进式披露后已非必需）。 |
 | `DESIGN.md` | — | 架构设计说明、宿主集成核验结论与路线图。 |
 
-**插件导出**（`packages/plugin/package.json`）：`"." → ./lib/index.js`、`"./client" → ./lib/client.js`、`"./locale/*.json" → ./locale/*.json`、`"./icon" → ./icon.svg`；`dsh.bundle.patch` 指向 `./cordis.patch.yml`，`dsh.client.platform` 为 `"web"`，`main` 为 `./lib/index.js`。`cordis.patch.yml` 声明 `dsh-swarm` 插件以及极简的 `swarm-native` Agent 预设（`@deepseek-ai/dsh-tool-registry-native`、`dsh-tool-fs`、`dsh-tool-fs-search`、按平台启用的 `dsh-tool-bash`/`dsh-tool-pwsh`、`dsh-tool-web`），不含任何 PTC 子进程。
+**插件导出**（`packages/plugin/package.json`）：`"." → ./lib/index.js`、`"./client" → ./lib/client.js`、`"./locale/*.json" → ./locale/*.json`、`"./icon" → ./icon.svg`；`lib/quickjs.wasm` 会随 `lib/index.js` 一并产出，因此原生 `swarm_js` 装上插件即开箱可用，不依赖运行时外部 `node_modules`。`dsh.bundle.patch` 指向 `./cordis.patch.yml`，`dsh.client.platform` 为 `"web"`，`main` 为 `./lib/index.js`。`cordis.patch.yml` 声明 `dsh-swarm` 插件以及极简的 `swarm-native` Agent 预设（`@deepseek-ai/dsh-tool-registry-native`、`dsh-tool-fs`、`dsh-tool-fs-search`、按平台启用的 `dsh-tool-bash`/`dsh-tool-pwsh`、`dsh-tool-web`），不含任何 PTC 子进程。
 
 ## 环境要求
 
@@ -57,15 +59,16 @@ bun run test            # bun test --max-concurrency 1
 bun run build:plugin    # bun run --cwd packages/plugin build
 ```
 
-- `bun run build:plugin` 调用 `packages/plugin/scripts/build.ts`（即该包的 `bun run build`）：使用 `sourcemap: "none"` 将 `src/index.ts` 打包为 `lib/index.js`（不嵌入本机路径），并把 `src/client/client.js` 复制为 `lib/client.js`。`lib/` 已被 git 忽略。
+- `bun run build:plugin` 调用 `packages/plugin/scripts/build.ts`（即该包的 `bun run build`）：使用 `sourcemap: "none"` 将 `src/index.ts`（含 `@herbin/dsh-swarm-repl` 与 `quickjs-wasi` 胶水代码）打包为 `lib/index.js`（不嵌入本机路径），复制 `src/client/client.js` 为 `lib/client.js`，并复制 `quickjs.wasm` 为 `lib/quickjs.wasm`（权限均为 `0644`）。`lib/` 已被 git 忽略。
 - `packages/mcp` 提供 `bun run start` → `bun src/index.ts`。
-- 测试位于 `packages/plugin/test`：`lanes.test.ts`（信号量车道、取消即时移出、排队超时）、`admin-routes.test.ts`（owner 鉴权、status/lanes/cancel/dispose/clear-history、热更新车道唤醒）、`client-slots.test.ts`（客户端 bundle 槽位与词典注册）以及 `swarm.e2e.test.ts`（插件 UDS + `SwarmClient` + QuickJS REPL、落盘与纯内存模式、结构化输出、车道限流、`maxSteps`、追问/取消/释放、清空历史）。
+- 测试位于 `packages/plugin/test`：`lanes.test.ts`（信号量车道、取消即时移出、排队超时）、`admin-routes.test.ts`（owner 鉴权、status/lanes/cancel/dispose/clear-history、热更新车道唤醒）、`client-slots.test.ts`（客户端 bundle 槽位与词典注册）、`native-tools.test.ts`（渐进式披露生命周期、BSH JSON Schema 契约校验、每会话独立原生 `swarm_js`/`swarm_wait` 隔离、防套娃守卫、会话释放清理与取消中断）以及 `swarm.e2e.test.ts`（插件 UDS + `SwarmClient` + QuickJS REPL、落盘与纯内存模式、结构化输出、车道限流、`maxSteps`、追问/取消/释放、清空历史）。
 
 ## 快速开始
 
 1. 安装依赖并构建插件（`bun install && bun run build:plugin`）。
-2. 在 DSH/BSH 宿主中以外部插件方式加载 `dsh-swarm-plugin`（通过 `cordis.patch.yml` 与宿主的插件 bundle 机制）。插件默认监听 `~/.dsh/swarm.sock`。
-3. 在 MCP 客户端中配置 `packages/mcp/src/index.ts`：
+2. 在 DSH/BSH 宿主中以外部插件方式加载 `dsh-swarm-plugin`（通过 `cordis.patch.yml` 与宿主的插件 bundle 机制）。
+   - **在 BSH/DSH 内部会话中直接使用**：安装插件即原生注册 `swarm_js` 与 `swarm_wait`，**无需配置 MCP，也无需额外安装 skill**。首次调用 `await swarm.health()` 或 `await swarm.models()` 时，工具返回会自动附带完整的使用指南。
+   - **从外部 MCP 客户端接入**（Antigravity、Codex 等）：插件默认同时监听 `~/.dsh/swarm.sock`，在客户端配置 `packages/mcp/src/index.ts` 即可：
 
 ```json
 {

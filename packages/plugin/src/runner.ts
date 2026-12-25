@@ -238,6 +238,7 @@ interface EventWaiter {
   readonly after: number;
   readonly wakeOn: ReadonlySet<WakeOnKind>;
   readonly timeoutMs: number;
+  readonly waitToolName: string;
   resolve: (response: WaitResponse) => void;
   cleanup: () => void;
 }
@@ -304,6 +305,15 @@ export class SwarmManager {
 
   set_listening(value: boolean): void {
     this.listening = value;
+  }
+
+  is_swarm_session(sessionId: string | undefined): boolean {
+    if (!sessionId) return false;
+    if (sessionId.startsWith("swarm-run_")) return true;
+    for (const run of this.runs.values()) {
+      if (run.sessionId === sessionId) return true;
+    }
+    return false;
   }
 
   update_lane_limits(partial: Partial<LaneLimits>): Record<LaneName, LaneStats> {
@@ -667,17 +677,39 @@ export class SwarmManager {
     };
   }
 
-  async wait(input: ParsedWaitInput, signal?: AbortSignal): Promise<WaitResponse> {
+  async wait(
+    input: ParsedWaitInput,
+    signal?: AbortSignal,
+    waitToolName = "wait_for_event",
+  ): Promise<WaitResponse> {
     const targetRuns = this.resolve_wait_targets(input.ids, input.batchId);
     const targetIds = new Set(targetRuns.map((run) => run.runId));
     const after = input.after ?? 0;
     const wakeOn = new Set<WakeOnKind>(input.wakeOn ?? []);
 
-    const immediate = this.evaluate_wait_state(targetIds, input.batchId, input.mode, after, wakeOn, input.timeoutMs);
+    const immediate = this.evaluate_wait_state(
+      targetIds,
+      input.batchId,
+      input.mode,
+      after,
+      wakeOn,
+      input.timeoutMs,
+      waitToolName,
+    );
     if (immediate) return immediate;
 
     if (input.timeoutMs === 0) {
-      return this.build_wait_response("timeout", targetIds, input.batchId, input.mode, after, wakeOn, input.timeoutMs, []);
+      return this.build_wait_response(
+        "timeout",
+        targetIds,
+        input.batchId,
+        input.mode,
+        after,
+        wakeOn,
+        input.timeoutMs,
+        [],
+        waitToolName,
+      );
     }
 
     return new Promise<WaitResponse>((resolve) => {
@@ -686,7 +718,19 @@ export class SwarmManager {
       const on_abort = () => {
         this.waiters.delete(waiter);
         waiter.cleanup();
-        resolve(this.build_wait_response("timeout", targetIds, input.batchId, input.mode, after, wakeOn, input.timeoutMs, []));
+        resolve(
+          this.build_wait_response(
+            "timeout",
+            targetIds,
+            input.batchId,
+            input.mode,
+            after,
+            wakeOn,
+            input.timeoutMs,
+            [],
+            waitToolName,
+          ),
+        );
       };
 
       const waiter: EventWaiter = {
@@ -696,6 +740,7 @@ export class SwarmManager {
         after,
         wakeOn,
         timeoutMs: input.timeoutMs,
+        waitToolName,
         resolve,
         cleanup: () => {
           if (timer !== undefined) clearTimeout(timer);
@@ -707,7 +752,19 @@ export class SwarmManager {
         this.waiters.delete(waiter);
         waiter.cleanup();
         const matching = this.collect_matching_events(targetIds, after, wakeOn);
-        resolve(this.build_wait_response("timeout", targetIds, input.batchId, input.mode, after, wakeOn, input.timeoutMs, matching));
+        resolve(
+          this.build_wait_response(
+            "timeout",
+            targetIds,
+            input.batchId,
+            input.mode,
+            after,
+            wakeOn,
+            input.timeoutMs,
+            matching,
+            waitToolName,
+          ),
+        );
       }, input.timeoutMs);
 
       if (signal?.aborted) {
@@ -725,7 +782,17 @@ export class SwarmManager {
       this.waiters.delete(waiter);
       waiter.cleanup();
       waiter.resolve(
-        this.build_wait_response("timeout", waiter.targetIds, waiter.batchId, waiter.mode, waiter.after, waiter.wakeOn, waiter.timeoutMs, []),
+        this.build_wait_response(
+          "timeout",
+          waiter.targetIds,
+          waiter.batchId,
+          waiter.mode,
+          waiter.after,
+          waiter.wakeOn,
+          waiter.timeoutMs,
+          [],
+          waiter.waitToolName,
+        ),
       );
     }
     await Promise.allSettled([...this.runs.values()].map((run) => this.dispose_single_run(run)));
@@ -1291,6 +1358,7 @@ export class SwarmManager {
         waiter.after,
         waiter.wakeOn,
         waiter.timeoutMs,
+        waiter.waitToolName,
       );
       if (response) {
         this.waiters.delete(waiter);
@@ -1307,6 +1375,7 @@ export class SwarmManager {
     after: number,
     wakeOn: ReadonlySet<WakeOnKind>,
     timeoutMs: number,
+    waitToolName: string,
   ): WaitResponse | undefined {
     const runs = [...targetIds].map((id) => this.runs.get(id)!).filter(Boolean);
     const allDone = runs.length > 0 && runs.every((run) => is_terminal(run.status));
@@ -1320,26 +1389,26 @@ export class SwarmManager {
 
     if (mode === "all") {
       if (allDone) {
-        return this.build_wait_response("all_terminal", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching);
+        return this.build_wait_response("all_terminal", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching, waitToolName);
       }
       if (hasRequestedProgress) {
-        return this.build_wait_response("event", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching);
+        return this.build_wait_response("event", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching, waitToolName);
       }
       return undefined;
     }
 
     // mode === "any"
     if (allDone) {
-      return this.build_wait_response("all_terminal", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching);
+      return this.build_wait_response("all_terminal", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching, waitToolName);
     }
     if (hasTerminalEvent) {
-      return this.build_wait_response("terminal", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching);
+      return this.build_wait_response("terminal", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching, waitToolName);
     }
     if (hasRequestedProgress) {
-      return this.build_wait_response("event", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching);
+      return this.build_wait_response("event", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching, waitToolName);
     }
     if (after === 0 && runs.some((run) => is_terminal(run.status))) {
-      return this.build_wait_response("terminal", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching);
+      return this.build_wait_response("terminal", targetIds, batchId, mode, after, wakeOn, timeoutMs, matching, waitToolName);
     }
     return undefined;
   }
@@ -1374,6 +1443,7 @@ export class SwarmManager {
     wakeOn: ReadonlySet<WakeOnKind>,
     timeoutMs: number,
     events: SwarmEvent[],
+    waitToolName = "wait_for_event",
   ): WaitResponse {
     const runs = [...targetIds]
       .map((id) => this.runs.get(id))
@@ -1386,7 +1456,7 @@ export class SwarmManager {
     const nextCall: WaitResponse["nextCall"] = allDone
       ? null
       : {
-          tool: "wait_for_event",
+          tool: waitToolName,
           arguments: {
             ...(batchId !== undefined ? { batchId } : { ids: [...targetIds] }),
             mode,

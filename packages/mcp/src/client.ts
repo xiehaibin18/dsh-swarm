@@ -4,9 +4,8 @@ import {
   batch_snapshot_schema,
   DEFAULT_SOCKET_RELATIVE_PATH,
   health_response_schema,
+  MCP_SWARM_TOOL_NAMES,
   repl_args,
-  repl_help,
-  repl_methods,
   run_snapshot_schema,
   wait_input,
   wait_response_schema,
@@ -17,6 +16,7 @@ import {
   type WaitInput,
   type WaitResponse,
 } from "@herbin/dsh-swarm-protocol";
+import { format_help_response } from "@herbin/dsh-swarm-repl";
 
 export interface SwarmClientOptions {
   readonly socketPath?: string;
@@ -85,8 +85,7 @@ export class SwarmClient {
   async call_method(method: ReplMethod, supplied: unknown[]): Promise<unknown> {
     switch (method) {
       case "help": {
-        const [name] = repl_args.help.parse(supplied);
-        return name ? repl_help[name] : { methods: repl_methods, usage: "await swarm.help('batch')" };
+        return format_help_response(supplied, MCP_SWARM_TOOL_NAMES);
       }
       case "health": {
         repl_args.health.parse(supplied);

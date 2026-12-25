@@ -2,37 +2,39 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-**dsh-swarm** is a lightweight swarm orchestration bridge for **DeepSeek Harness (DSH)** and **BeepSeek Harness (BSH)**. It lets an MCP-capable agent (for example Antigravity) fan out many model workers in parallel inside a running DSH/BSH host, throttle tool-heavy work with per-class resource lanes, collect structured JSON results, and observe or steer everything from a desktop sidebar panel.
+**dsh-swarm** is a lightweight swarm orchestration bridge for **DeepSeek Harness (DSH)** and **BeepSeek Harness (BSH)**. It exposes the same persistent QuickJS REPL + long-poll wait ergonomics both **natively inside BSH/DSH sessions** (`swarm_js` + `swarm_wait`, zero MCP hop) and **over MCP** (`js` + `wait_for_event`) for external harnesses such as Antigravity and Codex. Built-in **progressive disclosure** automatically returns the core usage guide on the first discovery call and contextual tips on demand, so no per-harness skill file is required.
 
-The repository is a Bun workspace containing three packages, an agent skill, and design notes.
+The repository is a Bun workspace containing four packages, an optional agent skill, and design notes.
 
 ## Architecture
 
 ```text
-MCP client (e.g. Antigravity)
-        │  stdio: tools `js` and `wait_for_event`
-        ▼
-dsh-swarm-mcp-server         packages/mcp
-        │  JSON over HTTP on a 0600 Unix Domain Socket
-        ▼
-dsh-swarm-plugin             packages/plugin (external Cordis plugin in the host)
-  ├─ SwarmManager            run/batch pool, events, waiters, lifecycle
-  ├─ LaneScheduler           llm · io-light · search · exec-heavy
-  ├─ admin routes            /api/dsh-swarm/admin/* (owner-only web routes)
-  └─ client bundle           desktop sidebar Observatory panel (web UI)
+External MCP client (Antigravity / Codex)        BSH / DSH native session
+        │  stdio: `js` & `wait_for_event`                 │  in-process: `swarm_js` & `swarm_wait`
+        ▼                                                 │  (per-session QuickJS REPL + progressive guide)
+dsh-swarm-mcp-server       packages/mcp                   │
+        │  JSON over HTTP on 0600 UDS                     │
+        ▼                                                 ▼
+dsh-swarm-plugin           packages/plugin (external Cordis plugin in the host)
+  ├─ native tools          `swarm_js` + `swarm_wait` (direct in-process SwarmManager dispatch)
+  ├─ SwarmManager          run/batch pool, events, waiters, lifecycle
+  ├─ LaneScheduler         llm · io-light · search · exec-heavy
+  ├─ admin routes          /api/dsh-swarm/admin/* (owner-only web routes)
+  └─ client bundle         desktop sidebar Observatory panel (web UI)
 ```
 
 ### Packages and files
 
 | Path | Package name | Role |
 |---|---|---|
-| `packages/protocol` | `@herbin/dsh-swarm-protocol` | Shared Zod schemas and TypeScript types (`exports["."] = ./src/index.ts`). Defines request/response contracts, run/batch snapshots (including live `steps`, `toolCalls`, `toolErrors`, `lastTool`, `waitingLane`, `waitingMs`, `elapsedMs`, `idleMs`), events, lane names, tool profiles, `wait_input`, REPL methods, and `DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock"`. |
-| `packages/plugin` | `dsh-swarm-plugin` | External Cordis plugin mounted in a DSH/BSH host with `inject = ["agents", "llm", "tools", "systemPrompt", "sessionData"]`. Runs the `0600` Unix socket server, `SwarmManager`, lane scheduler, scoped `structured_output`, in-memory `MemorySessionData`, owner-only admin routes, and the Observatory web client. |
-| `packages/mcp` | `dsh-swarm-mcp-server` | Thin Bun MCP stdio server exposing `js` (persistent QuickJS-WASI REPL with a frozen `swarm` object) and `wait_for_event`. |
-| `skills/dsh-swarm/SKILL.md` | — | Agent-facing usage guide for the `dsh_swarm` MCP server. |
+| `packages/protocol` | `@herbin/dsh-swarm-protocol` | Shared Zod schemas, TypeScript types, tool descriptions, and progressive-disclosure guidance (`ProgressiveDisclosureTracker`, core/worker/structured-output tips). Defines request/response contracts, live `RunSnapshot` telemetry (`steps`, `toolCalls`, `toolErrors`, `lastTool`, `waitingLane`, `waitingMs`, `elapsedMs`, `idleMs`), events, lane names, tool profiles, `wait_input`, and `DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock"`. |
+| `packages/repl` | `@herbin/dsh-swarm-repl` | Shared QuickJS-WASI persistent REPL engine and progressive-disclosure wrapper (`open_swarm_repl`, `create_quickjs_engine_factory`, `format_help_response`) used by both `packages/plugin` (in-process) and `packages/mcp` (over UDS). |
+| `packages/plugin` | `dsh-swarm-plugin` | External Cordis plugin mounted in a DSH/BSH host with `inject = ["agents", "llm", "tools", "systemPrompt", "sessionData"]`. Registers native BSH tools (`swarm_js` + `swarm_wait`) with per-session QuickJS REPLs, runs the `0600` Unix socket server, `SwarmManager`, lane scheduler, scoped `structured_output`, in-memory `MemorySessionData`, owner-only admin routes, and the Observatory web client. |
+| `packages/mcp` | `dsh-swarm-mcp-server` | Thin Bun MCP stdio server exposing `js` (persistent QuickJS-WASI REPL with a frozen `swarm` object + progressive disclosure) and `wait_for_event`. |
+| `skills/dsh-swarm/SKILL.md` | — | Optional quick-reference skill for external MCP harnesses (no longer strictly required thanks to built-in progressive disclosure). |
 | `DESIGN.md` | — | Architecture rationale, host integration findings, and roadmap. |
 
-**Plugin exports** (`packages/plugin/package.json`): `"." → ./lib/index.js`, `"./client" → ./lib/client.js`, `"./locale/*.json" → ./locale/*.json`, `"./icon" → ./icon.svg`; `dsh.bundle.patch` is `./cordis.patch.yml`, `dsh.client.platform` is `"web"`, and `main` is `./lib/index.js`. `cordis.patch.yml` declares the `dsh-swarm` plugin plus a minimal `swarm-native` agent preset (`@deepseek-ai/dsh-tool-registry-native`, `dsh-tool-fs`, `dsh-tool-fs-search`, `dsh-tool-bash`/`dsh-tool-pwsh` by platform, `dsh-tool-web`) with zero PTC subprocesses.
+**Plugin exports** (`packages/plugin/package.json`): `"." → ./lib/index.js`, `"./client" → ./lib/client.js`, `"./locale/*.json" → ./locale/*.json`, `"./icon" → ./icon.svg`; `lib/quickjs.wasm` is shipped alongside `lib/index.js` so native `swarm_js` runs out of the box with zero runtime `node_modules` resolution. `dsh.bundle.patch` is `./cordis.patch.yml`, `dsh.client.platform` is `"web"`, and `main` is `./lib/index.js`. `cordis.patch.yml` declares the `dsh-swarm` plugin plus a minimal `swarm-native` agent preset (`@deepseek-ai/dsh-tool-registry-native`, `dsh-tool-fs`, `dsh-tool-fs-search`, `dsh-tool-bash`/`dsh-tool-pwsh` by platform, `dsh-tool-web`) with zero PTC subprocesses.
 
 ## Requirements
 
@@ -57,15 +59,16 @@ bun run test            # bun test --max-concurrency 1
 bun run build:plugin    # bun run --cwd packages/plugin build
 ```
 
-- `bun run build:plugin` invokes `packages/plugin/scripts/build.ts` (`bun run build` in that package): bundles `src/index.ts` to `lib/index.js` with `sourcemap: "none"` (no machine paths embedded) and copies `src/client/client.js` to `lib/client.js`. `lib/` is git-ignored.
+- `bun run build:plugin` invokes `packages/plugin/scripts/build.ts` (`bun run build` in that package): bundles `src/index.ts` (including `@herbin/dsh-swarm-repl` and `quickjs-wasi` glue) to `lib/index.js` with `sourcemap: "none"` (no machine paths embedded), copies `src/client/client.js` to `lib/client.js`, and copies `quickjs.wasm` to `lib/quickjs.wasm` (all `0644`). `lib/` is git-ignored.
 - `packages/mcp` exposes `bun run start` → `bun src/index.ts`.
-- Tests live in `packages/plugin/test`: `lanes.test.ts` (semaphore lanes, abort eviction, queue timeout), `admin-routes.test.ts` (owner auth, status/lanes/cancel/dispose/clear-history, hot lane wakeups), `client-slots.test.ts` (client bundle slot and locale registration), and `swarm.e2e.test.ts` (plugin UDS + `SwarmClient` + QuickJS REPL, persisted and ephemeral modes, structured output, lane throttling, `maxSteps`, follow-up/cancel/dispose, clear-history).
+- Tests live in `packages/plugin/test`: `lanes.test.ts` (semaphore lanes, abort eviction, queue timeout), `admin-routes.test.ts` (owner auth, status/lanes/cancel/dispose/clear-history, hot lane wakeups), `client-slots.test.ts` (client bundle slot and locale registration), `native-tools.test.ts` (progressive disclosure lifecycle, BSH JSON Schema compliance, per-session native `swarm_js`/`swarm_wait` isolation, recursion guard, disposal cleanup, abort handling), and `swarm.e2e.test.ts` (plugin UDS + `SwarmClient` + QuickJS REPL, persisted and ephemeral modes, structured output, lane throttling, `maxSteps`, follow-up/cancel/dispose, clear-history).
 
 ## Quick start
 
 1. Install dependencies and build the plugin (`bun install && bun run build:plugin`).
-2. Load `dsh-swarm-plugin` as an external plugin in your DSH/BSH host (via `cordis.patch.yml` and the host's plugin bundle mechanism). The plugin listens on `~/.dsh/swarm.sock` by default.
-3. Point an MCP client at `packages/mcp/src/index.ts`:
+2. Load `dsh-swarm-plugin` as an external plugin in your DSH/BSH host (via `cordis.patch.yml` and the host's plugin bundle mechanism).
+   - **Inside BSH/DSH sessions**: `swarm_js` and `swarm_wait` are registered natively out of the box—no MCP configuration or skill installation is needed! Start with `await swarm.health()` or `await swarm.models()` and the first tool response automatically includes the full usage guide.
+   - **From external MCP clients** (Antigravity, Codex, etc.): the plugin also listens on `~/.dsh/swarm.sock` by default; point your MCP client at `packages/mcp/src/index.ts`:
 
 ```json
 {

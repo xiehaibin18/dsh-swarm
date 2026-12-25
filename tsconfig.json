@@ -10,6 +10,7 @@
   },
   "include": [
     "packages/protocol/src/**/*.ts",
+    "packages/repl/src/**/*.ts",
     "packages/plugin/src/**/*.ts",
     "packages/plugin/test/**/*.ts",
     "packages/mcp/src/**/*.ts"

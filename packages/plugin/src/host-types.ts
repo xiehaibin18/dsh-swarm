@@ -101,15 +101,25 @@ export interface HostToolExecutionResult {
   readonly error?: { readonly message?: string; readonly info?: { readonly name?: string; readonly code?: string } };
 }
 
+export interface HostToolCallView {
+  readonly card: "generic";
+  readonly title: string;
+  readonly kind?: "read" | "edit" | "delete" | "move" | "search" | "execute" | "fetch" | "other";
+  readonly rawInput?: unknown;
+  readonly content?: readonly HostContentBlock[];
+}
+
 export interface HostToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly parameters: Record<string, unknown>;
-  readonly host?: string;
+  readonly host?: "bound" | "explicit" | "independent";
   readonly output?: {
     readonly schema: Record<string, unknown>;
     readonly render: (args: unknown, value: unknown) => readonly HostContentBlock[];
   };
+  isConcurrencySafe?(args: unknown): boolean;
+  presentCall?(args: unknown): HostToolCallView | undefined;
   execute(args: unknown, exec: HostToolRunContext): Promise<unknown>;
 }
 
@@ -247,6 +257,7 @@ export interface HostWebServer {
 export interface HostContext {
   readonly agents: HostAgentRegistry;
   readonly llm: HostLlmService;
+  readonly tools?: HostToolsService;
   readonly sessionData?: HostSessionDataService;
   readonly logger?: HostLogger;
   readonly webServer?: HostWebServer;

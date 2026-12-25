@@ -195,7 +195,7 @@ export const wait_response_schema = z.object({
   runs: z.array(run_snapshot_schema),
   allDone: z.boolean(),
   nextCall: z.object({
-    tool: z.literal("wait_for_event"),
+    tool: z.string().min(1),
     arguments: z.object({
       ids: z.array(z.string()).optional(),
       batchId: z.string().optional(),
@@ -225,9 +225,11 @@ export const repl_methods = [
 export type ReplMethod = (typeof repl_methods)[number];
 
 export const repl_method_name = z.enum(repl_methods);
+export const repl_help_topic = z.enum([...repl_methods, "guide", "all"]);
+export type ReplHelpTopic = z.infer<typeof repl_help_topic>;
 
 export const repl_args = {
-  help: z.tuple([]).or(z.tuple([repl_method_name])),
+  help: z.tuple([]).or(z.tuple([repl_help_topic])),
   health: z.tuple([]),
   models: z.tuple([]),
   spawn: z.tuple([create_run_input]),
@@ -252,7 +254,7 @@ export const repl_args = {
 } as const;
 
 export const repl_help: Record<ReplMethod, string> = {
-  help: "help(method?) — List swarm REPL methods or show usage for one method.",
+  help: "help(topic?) — List methods + core guide, show one method (`help('batch')`), or re-display the complete guide (`help('guide')`).",
   health: "health() — Return BSH host PID, memory RSS, active run counts, and resource lane occupancy.",
   models: "models() — List available provider routes and models configured in BSH.",
   spawn: "spawn({ prompt, provider?, model?, profile?, allowTools?, schema?, cwd?, maxSteps?, timeoutMs?, ephemeral?, visible? }) — Start one background swarm run and return its RunSnapshot.",
@@ -270,3 +272,5 @@ export function error_message(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
 }
+
+export * from "./guidance.ts";

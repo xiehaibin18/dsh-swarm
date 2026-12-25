@@ -4,6 +4,7 @@ import { DEFAULT_SOCKET_RELATIVE_PATH } from "@herbin/dsh-swarm-protocol";
 import { register_admin_routes } from "./admin-routes.ts";
 import type { HostContext } from "./host-types.ts";
 import type { LaneLimits } from "./lanes.ts";
+import { register_native_swarm_tools } from "./native-tools.ts";
 import { SwarmManager } from "./runner.ts";
 import { start_swarm_uds_server } from "./server.ts";
 
@@ -41,6 +42,8 @@ export function apply(ctx: HostContext, config: SwarmPluginConfig = {}): void {
       await manager.shutdown();
     };
   }, "dsh-swarm: uds server");
+
+  ctx.effect(() => register_native_swarm_tools(ctx, manager), "dsh-swarm: native tools");
 
   ctx.inject?.(["webServer"], (webCtx) => {
     if (!webCtx.webServer) return;

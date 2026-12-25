@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { error_message, repl_method_name, repl_methods, type ReplMethod } from "@herbin/dsh-swarm-protocol";
 import { EvalFlags, QuickJS } from "quickjs-wasi";
 import { z } from "zod";
@@ -12,9 +15,9 @@ export class ReplTimeoutError extends Error {
 export type ReplDispatch = (method: ReplMethod, args: unknown[]) => Promise<unknown>;
 
 /**
- * Engine-agnostic boundary for the MCP JS REPL.
+ * Engine-agnostic boundary for the swarm JS REPL.
  * Currently backed by quickjs-wasi; intentionally thin so alternative engines
- * (such as jillclimb) can drop in without touching MCP protocol or client code.
+ * can drop in without touching MCP protocol, BSH plugin tools, or client code.
  */
 export interface ReplEngine {
   evaluate(code: string, timeoutMs: number): Promise<unknown>;
@@ -26,8 +29,52 @@ export interface ReplEngineFactory {
   create(dispatch: ReplDispatch): Promise<ReplEngine>;
 }
 
-export async function create_quickjs_engine_factory(memoryLimitBytes = 48 * 1024 * 1024): Promise<ReplEngineFactory> {
-  const wasm = await Bun.file(new URL(import.meta.resolve("quickjs-wasi/quickjs.wasm"))).arrayBuffer();
+export interface QuickJsEngineFactoryOptions {
+  readonly memoryLimitBytes?: number;
+  readonly wasmUrl?: URL | string;
+}
+
+function to_exact_array_buffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(copy).set(bytes);
+  return copy;
+}
+
+export function resolve_quickjs_wasm_path(explicitUrl?: URL | string): string {
+  const candidates: Array<URL | string> = [];
+  if (explicitUrl !== undefined) {
+    candidates.push(explicitUrl);
+  }
+  candidates.push(new URL("./quickjs.wasm", import.meta.url));
+  try {
+    candidates.push(new URL(import.meta.resolve("quickjs-wasi/quickjs.wasm")));
+  } catch {
+    // Bundled builds without quickjs-wasi in runtime node_modules rely on the sibling quickjs.wasm asset.
+  }
+
+  for (const candidate of candidates) {
+    const filePath = candidate instanceof URL ? fileURLToPath(candidate) : (candidate.startsWith("file://") ? fileURLToPath(candidate) : candidate);
+    if (existsSync(filePath)) return filePath;
+  }
+
+  throw new Error(
+    "Unable to locate quickjs.wasm (checked explicit path, sibling ./quickjs.wasm, and quickjs-wasi/quickjs.wasm).",
+  );
+}
+
+async function load_quickjs_wasm(explicitUrl?: URL | string): Promise<ArrayBuffer> {
+  const filePath = resolve_quickjs_wasm_path(explicitUrl);
+  const bytes = await readFile(filePath);
+  return to_exact_array_buffer(bytes);
+}
+
+export async function create_quickjs_engine_factory(
+  options: number | QuickJsEngineFactoryOptions = {},
+): Promise<ReplEngineFactory> {
+  const normalized: QuickJsEngineFactoryOptions =
+    typeof options === "number" ? { memoryLimitBytes: options } : options;
+  const memoryLimitBytes = normalized.memoryLimitBytes ?? 48 * 1024 * 1024;
+  const wasm = await load_quickjs_wasm(normalized.wasmUrl);
 
   return {
     async create(dispatch: ReplDispatch): Promise<ReplEngine> {

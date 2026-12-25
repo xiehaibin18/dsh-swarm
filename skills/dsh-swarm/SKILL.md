@@ -14,10 +14,10 @@ description: >-
 
 # DSH Swarm MCP Usage Guide
 
-The `dsh_swarm` MCP server connects to the local `dsh-swarm-plugin` inside the running DSH/BSH Host over a `0600` Unix Domain Socket (`~/.dsh/swarm.sock`, or `DSH_SWARM_SOCKET`). It exposes two tools:
+The `dsh_swarm` MCP server connects to the local `dsh-swarm-plugin` inside the running DSH/BSH Host over a `0600` Unix Domain Socket (`~/.dsh/swarm.sock`, or `DSH_SWARM_SOCKET`). Inside BSH/DSH sessions themselves, `dsh-swarm-plugin` also registers native `swarm_js` and `swarm_wait` tools directly in-process (no MCP required). Both surfaces share built-in **progressive disclosure**: the first discovery call (`swarm.health()` / `swarm.models()`) automatically returns the core guide, and `await swarm.help("guide")` re-displays the full guide anytime (e.g. after context compaction). It exposes two tools:
 
-- **`js`**: Persistent QuickJS WebAssembly REPL injecting a frozen `swarm` global object (45 s per-call limit; bindings persist across calls on the same connection).
-- **`wait_for_event`**: Standalone renewable long-polling observer outside the `js` queue (default 50 s, up to 30 min). Supports `mode: "any"` (pipelined wakeup as each run finishes) or `mode: "all"` (wake when every target run is terminal).
+- **`js`** (or native **`swarm_js`**): Persistent QuickJS WebAssembly REPL injecting a frozen `swarm` global object (45 s per-call limit; bindings persist across calls on the same session/connection).
+- **`wait_for_event`** (or native **`swarm_wait`**): Standalone renewable long-polling observer outside the `js` queue (default 50 s, up to 30 min). Supports `mode: "any"` (pipelined wakeup as each run finishes) or `mode: "all"` (wake when every target run is terminal).
 
 ## Quick Workflow
 

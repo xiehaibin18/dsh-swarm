@@ -1,5 +1,6 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { resolve_quickjs_wasm_path } from "@herbin/dsh-swarm-repl";
 
 const root = resolve(import.meta.dir, "..");
 const outDir = resolve(root, "lib");
@@ -38,14 +39,21 @@ function sanitize_module_comments(source: string): string {
 }
 
 writeFileSync(bundlePath, sanitize_module_comments(readFileSync(bundlePath, "utf8")));
-
+chmodSync(bundlePath, 0o644);
 console.log("Built dsh-swarm-plugin -> lib/index.js");
 
 const clientSrc = resolve(root, "src/client/client.js");
 if (existsSync(clientSrc)) {
   const clientOut = resolve(outDir, "client.js");
   copyFileSync(clientSrc, clientOut);
+  chmodSync(clientOut, 0o644);
   console.log("Copied web client bundle: src/client/client.js -> lib/client.js");
 } else {
   console.log("Skipped web client bundle copy: src/client/client.js not found");
 }
+
+const quickjsWasmPath = resolve_quickjs_wasm_path();
+const quickjsWasmOut = resolve(outDir, "quickjs.wasm");
+copyFileSync(quickjsWasmPath, quickjsWasmOut);
+chmodSync(quickjsWasmOut, 0o644);
+console.log("Copied QuickJS WASI runtime -> lib/quickjs.wasm");

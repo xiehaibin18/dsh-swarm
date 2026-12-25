@@ -14,8 +14,8 @@
       "version": "0.1.0",
       "dependencies": {
         "@herbin/dsh-swarm-protocol": "workspace:*",
+        "@herbin/dsh-swarm-repl": "workspace:*",
         "@modelcontextprotocol/sdk": "1.32.0",
-        "quickjs-wasi": "3.6.2",
         "zod": "^4.0.0",
       },
     },
@@ -26,6 +26,9 @@
         "@herbin/dsh-swarm-protocol": "workspace:*",
         "zod": "^4.0.0",
       },
+      "devDependencies": {
+        "@herbin/dsh-swarm-repl": "workspace:*",
+      },
     },
     "packages/protocol": {
       "name": "@herbin/dsh-swarm-protocol",
@@ -34,9 +37,20 @@
         "zod": "^4.0.0",
       },
     },
+    "packages/repl": {
+      "name": "@herbin/dsh-swarm-repl",
+      "version": "0.1.0",
+      "dependencies": {
+        "@herbin/dsh-swarm-protocol": "workspace:*",
+        "quickjs-wasi": "3.6.2",
+        "zod": "^4.0.0",
+      },
+    },
   },
   "packages": {
     "@herbin/dsh-swarm-protocol": ["@herbin/dsh-swarm-protocol@workspace:packages/protocol"],
+
+    "@herbin/dsh-swarm-repl": ["@herbin/dsh-swarm-repl@workspace:packages/repl"],
 
     "@hono/node-server": ["@hono/node-server@2.1.13", "", { "peerDependencies": { "hono": "^4 || ^5.0.0-0" } }, "sha512-/GunSCimhJKMmv3jREzs5qk1DlWxjETtyxlqsQBSEsG7LUUeVpD2VEwrDsCqU4jdedRodnhJpOHW/64iugnQiw=="],
 

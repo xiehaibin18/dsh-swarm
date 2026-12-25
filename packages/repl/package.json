@@ -1,0 +1,25 @@
+{
+  "name": "@herbin/dsh-swarm-repl",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shared QuickJS-WASI persistent REPL and progressive-disclosure runtime for dsh-swarm.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiehaibin18/dsh-swarm.git",
+    "directory": "packages/repl"
+  },
+  "homepage": "https://github.com/xiehaibin18/dsh-swarm#readme",
+  "bugs": {
+    "url": "https://github.com/xiehaibin18/dsh-swarm/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@herbin/dsh-swarm-protocol": "workspace:*",
+    "quickjs-wasi": "3.6.2",
+    "zod": "^4.0.0"
+  }
+}
