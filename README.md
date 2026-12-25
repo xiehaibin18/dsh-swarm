@@ -34,7 +34,7 @@ dsh-swarm-plugin           packages/plugin (external Cordis plugin in the host)
 | `skills/dsh-swarm/SKILL.md` | — | Optional quick-reference skill for external MCP harnesses (no longer strictly required thanks to built-in progressive disclosure). |
 | `DESIGN.md` | — | Architecture rationale, host integration findings, and roadmap. |
 
-**Plugin exports** (`packages/plugin/package.json`): `"." → ./lib/index.js`, `"./client" → ./lib/client.js`, `"./locale/*.json" → ./locale/*.json`, `"./icon" → ./icon.svg`; `lib/quickjs.wasm` is shipped alongside `lib/index.js` so native `swarm_js` runs out of the box with zero runtime `node_modules` resolution. `dsh.bundle.patch` is `./cordis.patch.yml`, `dsh.client.platform` is `"web"`, and `main` is `./lib/index.js`. `cordis.patch.yml` declares the `dsh-swarm` plugin plus a minimal `swarm-native` agent preset (`@deepseek-ai/dsh-tool-registry-native`, `dsh-tool-fs`, `dsh-tool-fs-search`, `dsh-tool-bash`/`dsh-tool-pwsh` by platform, `dsh-tool-web`) with zero PTC subprocesses.
+**Plugin exports** (`packages/plugin/package.json`): `"." → ./lib/index.js`, `"./ptc-registry" → ./lib/ptc-registry.js`, `"./client" → ./lib/client.js`, `"./locale/*.json" → ./locale/*.json`, `"./icon" → ./icon.svg`; `lib/quickjs.wasm` is shipped alongside `lib/index.js` so native `swarm_js` runs out of the box with zero runtime `node_modules` resolution. `dsh.bundle.patch` is `./cordis.patch.yml`, `dsh.client.platform` is `"web"`, and `main` is `./lib/index.js`. `cordis.patch.yml` declares the `dsh-swarm` plugin plus two minimal agent presets: `swarm-native` (`@deepseek-ai/dsh-tool-registry-native` with explicit `allow` list, zero PTC subprocesses) and `swarm-ptc-bun` (`dsh-swarm-plugin/ptc-registry`, a restricted `PtcToolRegistry` using the host's native Bun `ptcRuntime`), each with `dsh-tool-fs`, `dsh-tool-fs-search`, `dsh-tool-bash`/`dsh-tool-pwsh`, and `dsh-tool-web`.
 
 ## Requirements
 
@@ -108,9 +108,29 @@ By default the MCP server talks to the long-lived desktop host (`~/.dsh/swarm.so
 | `readonly` | `read`, `read_image`, `grep`, `glob` | `read-only` | Mounts the `swarm-native` preset and restricts the inherited tool set to the whitelist. |
 | `workspace` | `read`, `read_image`, `grep`, `glob`, `edit`, `write`, `apply_patch`, `str_replace_editor`, `bash` | `workspace-write` | Mounts `swarm-native`; pass `cwd` for the workspace root. `bash` is the non-persistent sandboxed tool. |
 
-`allowTools: string[]` overrides the profile whitelist (intersected with tools actually available from the host when `getAll()` exists). Orchestration and interactive tools not listed above stay blocked.
+`allowTools: string[]` overrides the profile whitelist (intersected with host registrations via `getRegistration()` or `getAll()`). Never list `"run_code"` in `allowTools` — list underlying tools (`read`, `grep`, `edit`, etc.) instead; under PTC runtimes, the whitelist constrains inner `tools.*` bindings. Orchestration and interactive tools not listed above stay blocked.
 
-When `schema` (a JSON Schema object) is supplied, a scoped `structured_output` tool is registered on the agent context and validated with the built-in validator; the final answer must come from a valid `structured_output` call, which concludes the turn. Runs that finish without it fail.
+## Execution runtimes
+
+`runtime` is optional and decoupled from `model`, `reasoningEffort`, and tool permissions (`profile` / `allowTools`). When omitted, existing behavior is preserved (`"none"` without tools, `"direct"` with tools).
+
+| Runtime | Preset candidates (default) | Behavior |
+|---|---|---|
+| `none` | *(none)* | Zero tools; cannot be combined with `profile !== "none"` or non-empty `allowTools`. |
+| `direct` | `swarm-native` | Direct native tool calls with zero PTC subprocesses; requires at least one tool. |
+| `bun` | `swarm-ptc-bun`, `ptc` | BSH native Bun PTC (`run_code` + inner `tools.*`). |
+| `psychoscript` | `swarm-ptc-psychoscript`, `ptc-psychoscript` | External Psychoscript PTC preset (provided by `dsh-ptc-runtimes`). |
+| `jillclimb` | `swarm-ptc-jillclimb`, `ptc-jillclimb` | External jillclimb Rust PTC preset (provided by `dsh-ptc-runtimes`). |
+
+- Preset mappings can be overridden via plugin config `runtimePresets` without modifying code.
+- `GET /v1/health` (`health.runtimes`) reports live availability, resolved `presetId`, candidates, and any broken-preset diagnostic for every runtime.
+- Requesting an unavailable or broken runtime fails immediately with `503 runtime_unavailable` — never silently downgrading to another runtime.
+- In PTC mode, `swarm:instructions` keeps `tools:ptc-only` and `tools:sdk` while stripping desktop prompt sections via `system-prompt/assemble`; outer `run_code` bypasses resource lanes while inner `tools.*` calls remain throttled.
+- Agent-local tool leaks (such as desktop `cua_run_code` or local shadows that bypass `tools.restrict`) are blocked across all paths: `none` and `direct` install a per-agent filtered native root plus a monotonic `tools.guard`; `swarm-ptc-bun` uses `dsh-swarm-plugin/ptc-registry` (matching `dsh-ptc-runtimes`'s restricted `WorkerRegistry`); and every runtime installs a monotonic execution guard.
+- Isolated PTC runtimes (`psychoscript` / `jillclimb`) are acquired via `agentPresets.serviceFor(agent, "ptcRuntime")` right after preset mount (never falling back to the host root Bun `ptcRuntime`), retained per run, and released before `handle.dispose()` on `cancel`, timeout, TTL expiry, `dispose`, and `shutdown`.
+- **Practical selection guide (defaults unchanged)**: keep `"none"` for pure reasoning/classification; keep default `"direct"` for small targeted reads, routine Explorer/Verifier checks, and workspace edits; explicitly pass `runtime: "jillclimb"` for multi-file or high-concurrency sharded reviews and large JSON/log aggregation (cuts uncached input ~30% vs `"direct"` at ~15 MiB/worker); reserve `"bun"` for tasks requiring host-permitted JS/TS modules.
+
+When `schema` (a JSON Schema object) is supplied, a scoped `structured_output` tool is registered on the agent context and validated with the built-in validator; the final answer must come from a valid `structured_output` call (or `await tools.structured_output(...)` in PTC mode), which concludes the turn. Runs that finish without it fail.
 
 ## Resource lanes
 
@@ -123,7 +143,7 @@ Swarm worker tool calls are wrapped in a per-agent `tools/execute` middleware an
 | `search` | `grep`, `glob`, `web_search` | 2 |
 | `exec-heavy` | `bash`, `pwsh`, `write`, `edit`, `apply_patch`, `str_replace_editor`, and any unknown tool | 1 |
 
-- `structured_output` bypasses lanes.
+- `structured_output` and outer PTC `run_code` bypass lanes (inner `tools.*` calls dispatched by `run_code` are still throttled in their own lanes, preventing `exec-heavy` deadlocks).
 - An `llm` lease is held from agent start until its turn settles (`whenIdle()`), so the lane also caps concurrent active swarm turns even when batch `concurrency` is higher (batch concurrency is capped at 32).
 - Lane limits are integers from 1 to 64 and can be changed at runtime from the Observatory UI or `POST /api/dsh-swarm/admin/lanes`; increasing a limit immediately admits queued waiters.
 - Queued tool calls honor the run's `AbortSignal`, so cancelling a run evicts its waiters without executing the body.
@@ -135,10 +155,10 @@ Transport: `Bun.serve({ unix: socketPath })` with JSON bodies, socket mode `0600
 
 | Method & path | Purpose |
 |---|---|
-| `GET /v1/health` | Host `pid`, `rssBytes`, `socketPath`, `activeRuns`, `trackedRuns`, `trackedBatches`, and lane stats. |
+| `GET /v1/health` | Host `pid`, `rssBytes`, `socketPath`, `activeRuns`, `trackedRuns`, `trackedBatches`, lane stats, and `runtimes` availability. |
 | `GET /v1/models` | Providers and models available from the host LLM service. |
-| `POST /v1/runs` | Create a run (201). Body: `create_run_input` — `prompt` required; optional `provider`, `model`, `reasoningEffort`, `maxTokens`, `system`, `label`, `profile`, `allowTools`, `schema`, `cwd`, `maxSteps`, `timeoutMs`, `ephemeral`, `visible`. |
-| `GET /v1/runs/:id` | `RunSnapshot`: `runId`, `batchId`, `sessionId`, `label`, `provider`, `model`, `profile`, `ephemeral`, `status` (`queued` \| `running` \| `completed` \| `failed` \| `cancelled`), `steps`, timestamps, `text`, `structured?`, `usage?`, `error`, `disposed`. |
+| `POST /v1/runs` | Create a run (201). Body: `create_run_input` — `prompt` required; optional `provider`, `model`, `reasoningEffort`, `maxTokens`, `system`, `label`, `profile`, `runtime`, `allowTools`, `schema`, `cwd`, `maxSteps`, `timeoutMs`, `ephemeral`, `visible`. |
+| `GET /v1/runs/:id` | `RunSnapshot`: `runId`, `batchId`, `sessionId`, `label`, `provider`, `model`, `profile`, `runtime`, `presetId`, `ephemeral`, `status` (`queued` \| `running` \| `completed` \| `failed` \| `cancelled`), `steps`, timestamps, `text`, `structured?`, `usage?`, `error`, `disposed`. |
 | `POST /v1/runs/:id/send` | `{ prompt, mode?: "followup" \| "steer" }` for a live, non-disposed run. |
 | `POST /v1/batches` | Create a batch (201). Body: `{ tasks: create_run_input[], concurrency?: 1..32 (default 8), label? }`. Returns `BatchSnapshot` (`batchId`, counts, `runIds`, `runs`, `done`). |
 | `GET /v1/batches/:id` | Current `BatchSnapshot`. |

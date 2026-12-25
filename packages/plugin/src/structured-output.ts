@@ -1,4 +1,4 @@
-import type { HostAgentContext, HostToolExecution, HostToolExecutionResult, HostToolRunContext } from "./host-types.ts";
+import type { HostAgentContext, HostToolDefinition, HostToolExecution, HostToolExecutionResult, HostToolRunContext } from "./host-types.ts";
 import { validate_json_schema } from "./json-schema.ts";
 
 export const STRUCTURED_OUTPUT_TOOL = "structured_output";
@@ -8,7 +8,21 @@ export const STRUCTURED_OUTPUT_INSTRUCTION =
   `\`${STRUCTURED_OUTPUT_TOOL}\` tool with arguments matching its parameter schema exactly. ` +
   "Do not finish with a plain text answer: only the tool call counts as your result.";
 
+export const PTC_STRUCTURED_OUTPUT_INSTRUCTION =
+  "When you have your final answer, you MUST report it by calling " +
+  `\`await tools.${STRUCTURED_OUTPUT_TOOL}(args)\` inside \`run_code\` with arguments matching its parameter schema exactly. ` +
+  `Do not finish with a plain text answer: only the \`tools.${STRUCTURED_OUTPUT_TOOL}\` call counts as your result.`;
+
+export function build_structured_output_instruction(ptcMode: boolean): string {
+  return ptcMode ? PTC_STRUCTURED_OUTPUT_INSTRUCTION : STRUCTURED_OUTPUT_INSTRUCTION;
+}
+
+export interface AttachStructuredOutputOptions {
+  readonly ptcMode?: boolean;
+}
+
 export interface StructuredOutputHandle {
+  readonly toolDefinition: HostToolDefinition;
   captured(): { readonly value: unknown } | undefined;
 }
 
@@ -27,11 +41,13 @@ class StructuredArgsError extends Error {
 export function attach_structured_output(
   agentCtx: HostAgentContext,
   schema: Record<string, unknown>,
+  options: AttachStructuredOutputOptions = {},
 ): StructuredOutputHandle {
   const staged = new Map<HostToolExecution, { readonly value: unknown }>();
   let captured: { readonly value: unknown } | undefined;
+  const instruction = build_structured_output_instruction(Boolean(options.ptcMode));
 
-  agentCtx.tools.register({
+  const toolDefinition: HostToolDefinition = {
     name: STRUCTURED_OUTPUT_TOOL,
     description:
       "Report your final structured result. Call this exactly once when your answer is complete; " +
@@ -56,13 +72,15 @@ export function attach_structured_output(
       exec.concludeTurn();
       return Promise.resolve({ recorded: true });
     },
-  });
+  };
+
+  agentCtx.tools.register(toolDefinition);
 
   const order = agentCtx.systemPrompt.getSectionOrder?.("STRUCTURED_OUTPUT") ?? 9500;
   agentCtx.systemPrompt.section({
     name: `tool:${STRUCTURED_OUTPUT_TOOL}`,
     order,
-    text: STRUCTURED_OUTPUT_INSTRUCTION,
+    text: instruction,
     interpolate: false,
   });
 
@@ -86,6 +104,7 @@ export function attach_structured_output(
   });
 
   return {
+    toolDefinition,
     captured: () => captured,
   };
 }

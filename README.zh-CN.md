@@ -34,7 +34,7 @@ dsh-swarm-plugin            packages/plugin（宿主内的外部 Cordis 插件�
 | `skills/dsh-swarm/SKILL.md` | — | 面向外部 MCP 客户端的可选速查技能文档（内置渐进式披露后已非必需）。 |
 | `DESIGN.md` | — | 架构设计说明、宿主集成核验结论与路线图。 |
 
-**插件导出**（`packages/plugin/package.json`）：`"." → ./lib/index.js`、`"./client" → ./lib/client.js`、`"./locale/*.json" → ./locale/*.json`、`"./icon" → ./icon.svg`；`lib/quickjs.wasm` 会随 `lib/index.js` 一并产出，因此原生 `swarm_js` 装上插件即开箱可用，不依赖运行时外部 `node_modules`。`dsh.bundle.patch` 指向 `./cordis.patch.yml`，`dsh.client.platform` 为 `"web"`，`main` 为 `./lib/index.js`。`cordis.patch.yml` 声明 `dsh-swarm` 插件以及极简的 `swarm-native` Agent 预设（`@deepseek-ai/dsh-tool-registry-native`、`dsh-tool-fs`、`dsh-tool-fs-search`、按平台启用的 `dsh-tool-bash`/`dsh-tool-pwsh`、`dsh-tool-web`），不含任何 PTC 子进程。
+**插件导出**（`packages/plugin/package.json`）：`"." → ./lib/index.js`、`"./ptc-registry" → ./lib/ptc-registry.js`、`"./client" → ./lib/client.js`、`"./locale/*.json" → ./locale/*.json`、`"./icon" → ./icon.svg`；`lib/quickjs.wasm` 会随 `lib/index.js` 一并产出，因此原生 `swarm_js` 装上插件即开箱可用，不依赖运行时外部 `node_modules`。`dsh.bundle.patch` 指向 `./cordis.patch.yml`，`dsh.client.platform` 为 `"web"`，`main` 为 `./lib/index.js`。`cordis.patch.yml` 声明 `dsh-swarm` 插件以及两个极简 Agent 预设：`swarm-native`（`@deepseek-ai/dsh-tool-registry-native` 配合显式 `allow`，零 PTC 子进程）和 `swarm-ptc-bun`（`dsh-swarm-plugin/ptc-registry` 受限 PTC 注册表，复用宿主原生 Bun `ptcRuntime`），两者仅装配 `dsh-tool-fs`、`dsh-tool-fs-search`、按平台启用的 `dsh-tool-bash`/`dsh-tool-pwsh` 与 `dsh-tool-web`。
 
 ## 环境要求
 
@@ -108,9 +108,29 @@ bun run build:plugin    # bun run --cwd packages/plugin build
 | `readonly` | `read`, `read_image`, `grep`, `glob` | `read-only` | 挂载 `swarm-native` 预设，并把继承的工具集裁剪到白名单。 |
 | `workspace` | `read`, `read_image`, `grep`, `glob`, `edit`, `write`, `apply_patch`, `str_replace_editor`, `bash` | `workspace-write` | 挂载 `swarm-native`；请传入 `cwd` 指定工作区根目录。`bash` 为非持久化沙箱工具。 |
 
-`allowTools: string[]` 可覆盖档位白名单（当宿主提供 `getAll()` 时，再与实际可用工具取交集）。上表之外的编排类与交互类工具保持屏蔽。
+`allowTools: string[]` 可覆盖档位白名单（优先通过 `getRegistration()` 与宿主注册工具取交集）。不要在 `allowTools` 中填写保留入口 `"run_code"`——只需列出底层工具名（如 `read`、`grep`、`edit`）；在 PTC 运行环境下，白名单同时约束 `run_code` 内部的 `tools.*` 绑定。上表之外的编排类与交互类工具保持屏蔽。
 
-传入 `schema`（JSON Schema 对象）时，会在 Agent 上下文注册作用域 `structured_output` 工具并由内置校验器校验；最终答案必须来自一次合法的 `structured_output` 调用，该调用会结束当前轮次。未调用即结束的 run 会被判为失败。
+## 执行运行环境（`runtime`）
+
+`runtime` 为可选字段，与 `model`、`reasoningEffort`、工具权限（`profile` / `allowTools`）正交解耦。省略时完全保持既有行为（无工具时为 `"none"`，有工具时为 `"direct"`）。
+
+| 逻辑标识 | 默认候选预设 ID | 说明 |
+|---|---|---|
+| `none` | *（无）* | 零工具；不可与 `profile !== "none"` 或非空 `allowTools` 同时使用。 |
+| `direct` | `swarm-native` | 原生工具直调，零 PTC 子进程；至少需配置一个工具。 |
+| `bun` | `swarm-ptc-bun`, `ptc` | BSH 原生 Bun PTC（`run_code` + 内部 `tools.*`）。 |
+| `psychoscript` | `swarm-ptc-psychoscript`, `ptc-psychoscript` | 外部 Psychoscript PTC 预设（由 `dsh-ptc-runtimes` 插件提供）。 |
+| `jillclimb` | `swarm-ptc-jillclimb`, `ptc-jillclimb` | 外部 jillclimb Rust PTC 预设（由 `dsh-ptc-runtimes` 插件提供）。 |
+
+- 可通过插件配置 `runtimePresets` 覆盖任意逻辑运行环境的预设 ID 映射，无需改代码。
+- `GET /v1/health`（`health.runtimes`）实时回报每个运行环境的可用性、解析出的 `presetId`、候选列表及损坏诊断。
+- 显式请求未安装或损坏的运行环境时立即返回 `503 runtime_unavailable`，绝不自动降级到其他引擎。
+- PTC 模式下通过 `system-prompt/assemble` 仅保留 `swarm:instructions`、`tools:ptc-only` 与 `tools:sdk`，自动滤除桌面冗余提示词；外层 `run_code` 不占用资源车道，内部 `tools.*` 仍按原车道限流。
+- 针对 `tools.restrict` 不拦截 Agent 本级注册项（如桌面 `cua_run_code` 或同名伪造工具）的宿主行为：`none` 与 `direct` 路径在 Agent 作用域安装精确过滤的原生 Root 及单调 `tools.guard`；`swarm-ptc-bun` 使用 `dsh-swarm-plugin/ptc-registry`（与 `dsh-ptc-runtimes` 的受限 `WorkerRegistry` 对齐）；所有运行环境均叠加单调执行守卫。
+- 隔离 PTC 运行时（`psychoscript` / `jillclimb`）在预设挂载后立即通过 `agentPresets.serviceFor(agent, "ptcRuntime")` 获取并绑定到 run（绝不回退到宿主原生 Bun 实例），并在 `cancel`、超时、空闲 TTL 到期、`dispose` 与 `shutdown` 时于 `handle.dispose()` 解绑之前释放。
+- **按场景显式选型建议（默认行为不变）**：纯推理/分类保持 `"none"`；小窗口定向读取、常规 Explorer/Verifier 与工作区修改保持默认 `"direct"`（零子进程）；多文件深度审阅、高并发分片审阅或大体积 JSON/日志聚合可显式传入 `runtime: "jillclimb"`（较 `"direct"` 稳定降低约 30% 普通输入 Token，每 Worker 仅约 15 MiB）；仅在确实需要宿主获准的 JS/TS 模块能力时选用 `"bun"`。
+
+传入 `schema`（JSON Schema 对象）时，会在 Agent 上下文注册作用域 `structured_output` 工具并由内置校验器校验；最终答案必须来自一次合法的 `structured_output` 调用（PTC 模式下为 `await tools.structured_output(...)`），该调用会结束当前轮次。未调用即结束的 run 会被判为失败。
 
 ## 资源车道
 
@@ -123,7 +143,7 @@ bun run build:plugin    # bun run --cwd packages/plugin build
 | `search` | `grep`、`glob`、`web_search` | 2 |
 | `exec-heavy` | `bash`、`pwsh`、`write`、`edit`、`apply_patch`、`str_replace_editor` 以及任何未知工具 | 1 |
 
-- `structured_output` 不经过车道。
+- `structured_output` 与 PTC 外层 `run_code` 不经过车道（`run_code` 内部调用的 `tools.*` 仍按各自工具名走对应车道，避免 `exec-heavy` 死锁）。
 - `llm` 车道租约从 Agent 启动一直占用到该轮次结束（`whenIdle()`），因此即使批次 `concurrency` 更高，它同时也会限制并发活跃的集群轮次（批次并发上限为 32）。
 - 车道上限为 1～64 的整数，可在运行时通过 Observatory UI 或 `POST /api/dsh-swarm/admin/lanes` 调整；提高上限会立即唤醒排队中的等待者。
 - 排队中的工具调用会响应 run 的 `AbortSignal`，因此取消 run 会立刻把等待者移出队列，且不会执行工具函数。
@@ -135,10 +155,10 @@ bun run build:plugin    # bun run --cwd packages/plugin build
 
 | 方法与路径 | 作用 |
 |---|---|
-| `GET /v1/health` | 返回宿主 `pid`、`rssBytes`、`socketPath`、`activeRuns`、`trackedRuns`、`trackedBatches` 与各车道状态。 |
+| `GET /v1/health` | 返回宿主 `pid`、`rssBytes`、`socketPath`、`activeRuns`、`trackedRuns`、`trackedBatches`、各车道状态与 `runtimes` 可用性。 |
 | `GET /v1/models` | 宿主 LLM 服务当前可用的 provider 与 model。 |
-| `POST /v1/runs` | 创建单个 run（201）。请求体为 `create_run_input`：`prompt` 必填；可选 `provider`、`model`、`reasoningEffort`、`maxTokens`、`system`、`label`、`profile`、`allowTools`、`schema`、`cwd`、`maxSteps`、`timeoutMs`、`ephemeral`、`visible`。 |
-| `GET /v1/runs/:id` | 返回 `RunSnapshot`：`runId`、`batchId`、`sessionId`、`label`、`provider`、`model`、`profile`、`ephemeral`、`status`（`queued` \| `running` \| `completed` \| `failed` \| `cancelled`）、`steps`、时间戳、`text`、`structured?`、`usage?`、`error`、`disposed`。 |
+| `POST /v1/runs` | 创建单个 run（201）。请求体为 `create_run_input`：`prompt` 必填；可选 `provider`、`model`、`reasoningEffort`、`maxTokens`、`system`、`label`、`profile`、`runtime`、`allowTools`、`schema`、`cwd`、`maxSteps`、`timeoutMs`、`ephemeral`、`visible`。 |
+| `GET /v1/runs/:id` | 返回 `RunSnapshot`：`runId`、`batchId`、`sessionId`、`label`、`provider`、`model`、`profile`、`runtime`、`presetId`、`ephemeral`、`status`（`queued` \| `running` \| `completed` \| `failed` \| `cancelled`）、`steps`、时间戳、`text`、`structured?`、`usage?`、`error`、`disposed`。 |
 | `POST /v1/runs/:id/send` | 对仍存活且未释放的 run 发送 `{ prompt, mode?: "followup" \| "steer" }`。 |
 | `POST /v1/batches` | 创建批次（201）。请求体：`{ tasks: create_run_input[], concurrency?: 1..32（默认 8）, label? }`。返回 `BatchSnapshot`（`batchId`、各类计数、`runIds`、`runs`、`done`）。 |
 | `GET /v1/batches/:id` | 返回当前 `BatchSnapshot`。 |

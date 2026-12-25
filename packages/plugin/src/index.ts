@@ -6,6 +6,7 @@ import type { HostContext } from "./host-types.ts";
 import type { LaneLimits } from "./lanes.ts";
 import { register_native_swarm_tools } from "./native-tools.ts";
 import { SwarmManager } from "./runner.ts";
+import type { RuntimePresetOverrides } from "./runtimes.ts";
 import { start_swarm_uds_server } from "./server.ts";
 
 export interface SwarmPluginConfig {
@@ -13,6 +14,7 @@ export interface SwarmPluginConfig {
   readonly laneLimits?: Partial<LaneLimits>;
   readonly ephemeralTtlMs?: number;
   readonly queueTimeoutMs?: number;
+  readonly runtimePresets?: RuntimePresetOverrides;
 }
 
 export const name = "dsh-swarm";
@@ -29,6 +31,7 @@ export function apply(ctx: HostContext, config: SwarmPluginConfig = {}): void {
     laneLimits: config.laneLimits,
     ephemeralTtlMs: config.ephemeralTtlMs,
     queueTimeoutMs: config.queueTimeoutMs,
+    runtimePresets: config.runtimePresets,
   });
 
   ctx.effect(() => {

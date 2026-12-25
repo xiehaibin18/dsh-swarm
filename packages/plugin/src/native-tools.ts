@@ -54,7 +54,11 @@ function apply_default_cwd(
   task: ParsedCreateRunInput,
   callerCwd: string | undefined,
 ): ParsedCreateRunInput {
-  if (task.cwd !== undefined || callerCwd === undefined || task.profile === "none") {
+  const needsWorkspace =
+    task.profile !== "none" ||
+    (task.allowTools?.length ?? 0) > 0 ||
+    (task.runtime !== undefined && task.runtime !== "none");
+  if (task.cwd !== undefined || callerCwd === undefined || !needsWorkspace) {
     return task;
   }
   return { ...task, cwd: callerCwd };

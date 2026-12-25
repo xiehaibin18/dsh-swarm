@@ -123,13 +123,51 @@ export interface HostToolDefinition {
   execute(args: unknown, exec: HostToolRunContext): Promise<unknown>;
 }
 
+export interface HostToolEntry {
+  readonly name: string;
+}
+
+export interface HostToolRegistrySource {
+  get(name: string, scope?: unknown): HostToolEntry | undefined;
+  getAll(scope?: unknown): readonly HostToolEntry[];
+}
+
+export interface HostToolRegistry {
+  register(tool: HostToolEntry): () => void;
+  include(source: HostToolRegistrySource): () => void;
+  get(name: string, scope?: unknown): HostToolEntry | undefined;
+  getAll(scope?: unknown): readonly HostToolEntry[];
+}
+
 export interface HostToolsService {
   register(tool: HostToolDefinition): () => void;
   restrict(filter: { readonly allow?: readonly string[]; readonly deny?: readonly string[] }): () => void;
   guard(
     guard: (exec: HostToolExecution) => string | undefined | { readonly reason: string; readonly info?: unknown },
   ): () => void;
-  getAll?(scope?: unknown): readonly { readonly name: string }[];
+  getAll?(scope?: unknown): readonly HostToolEntry[];
+  getRegistration?(name: string, scope?: unknown): HostToolEntry | undefined;
+  setRoot?(registry: HostToolRegistry): () => void;
+}
+
+export interface HostPtcRuntime {
+  readonly language?: string;
+  readonly executionInstructions?: string;
+  release?(owner: unknown): Promise<void>;
+  workerStats?(): { readonly total?: number; readonly idle?: number; readonly busy?: number };
+}
+
+export interface HostPromptSectionEntry {
+  readonly name: string;
+  readonly order: number;
+  readonly text: string;
+  readonly [key: string]: unknown;
+}
+
+export interface HostPromptAssembly {
+  readonly sections: readonly HostPromptSectionEntry[];
+  readonly contexts: readonly unknown[];
+  readonly variables: Record<string, string | undefined>;
 }
 
 export interface HostSystemPromptService {
@@ -227,9 +265,18 @@ export interface HostDefaultModelService {
   readonly model?: string;
 }
 
+export interface HostAgentPresetInfo {
+  readonly id: string;
+  readonly name?: string;
+  readonly description?: string;
+  readonly broken?: string;
+}
+
 export interface HostAgentPresetsService {
   mount(agentCtx: HostAgentContext, presetId?: string): Promise<unknown>;
-  list?(): Promise<readonly { readonly id: string }[]>;
+  list?(): Promise<readonly HostAgentPresetInfo[]>;
+  resolve?(presetId?: string): Promise<HostAgentPresetInfo>;
+  serviceFor?<T = unknown>(agent: { readonly ctx: HostAgentContext }, name: string): T | undefined;
 }
 
 export interface HostLogger {

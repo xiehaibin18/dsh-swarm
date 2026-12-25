@@ -1,4 +1,4 @@
-import type { LaneName, LaneStats } from "@herbin/dsh-swarm-protocol";
+import { RESERVED_PTC_ENTRY_TOOL, type LaneName, type LaneStats } from "@herbin/dsh-swarm-protocol";
 
 export interface LaneLimits {
   readonly llm: number;
@@ -22,7 +22,10 @@ const SEARCH_TOOLS = new Set(["grep", "glob", "web_search"]);
 const EXEC_HEAVY_TOOLS = new Set(["bash", "pwsh", "write", "edit", "apply_patch", "str_replace_editor"]);
 
 export function classify_tool_lane(toolName: string): LaneName | null {
-  if (toolName === "structured_output") return null;
+  // Exemption for structured_output and PTC outer run_code: inner tools.* calls
+  // dispatched from run_code enter tools/execute under their own names and lanes.
+  // Putting run_code in exec-heavy (limit 1) would deadlock nested bash/edit calls.
+  if (toolName === "structured_output" || toolName === RESERVED_PTC_ENTRY_TOOL) return null;
   if (IO_LIGHT_TOOLS.has(toolName)) return "io-light";
   if (SEARCH_TOOLS.has(toolName)) return "search";
   if (EXEC_HEAVY_TOOLS.has(toolName)) return "exec-heavy";

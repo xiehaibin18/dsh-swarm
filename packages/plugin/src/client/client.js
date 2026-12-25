@@ -107,6 +107,11 @@ window.__ModuleLoader__.load({
         profileNone: '无工具',
         profileReadonly: '只读',
         profileWorkspace: '工作区可写',
+        runtimeNone: '无工具',
+        runtimeDirect: '直调',
+        runtimeBun: 'Bun PTC',
+        runtimePsychoscript: 'Psychoscript',
+        runtimeJillclimb: 'jillclimb',
         stepsValue: '{count} 步',
         lastToolLabel: '最近工具',
         noTool: '尚未调用工具',
@@ -214,6 +219,11 @@ window.__ModuleLoader__.load({
         profileNone: 'No tools',
         profileReadonly: 'Read-only',
         profileWorkspace: 'Workspace write',
+        runtimeNone: 'No tools',
+        runtimeDirect: 'Direct',
+        runtimeBun: 'Bun PTC',
+        runtimePsychoscript: 'Psychoscript',
+        runtimeJillclimb: 'jillclimb',
         stepsValue: '{count} steps',
         lastToolLabel: 'Last tool',
         noTool: 'No tool call yet',
@@ -509,6 +519,14 @@ window.__ModuleLoader__.load({
       if (profile === 'readonly') return t('profileReadonly');
       if (profile === 'workspace') return t('profileWorkspace');
       return t('profileNone');
+    }
+
+    function runtimeText(t, runtime) {
+      if (runtime === 'direct') return t('runtimeDirect');
+      if (runtime === 'bun') return t('runtimeBun');
+      if (runtime === 'psychoscript') return t('runtimePsychoscript');
+      if (runtime === 'jillclimb') return t('runtimeJillclimb');
+      return t('runtimeNone');
     }
 
     function runDisplayName(run) {
@@ -897,6 +915,9 @@ window.__ModuleLoader__.load({
       const meta = [];
       if (run.provider || run.model) meta.push(`${run.provider || '?'} / ${run.model || '?'}`);
       meta.push(profileText(t, run.profile));
+      if (run.runtime && run.runtime !== 'none') {
+        meta.push(runtimeText(t, run.runtime));
+      }
       meta.push(t('stepsValue', { count: Number.isFinite(run.steps) ? run.steps : 0 }));
       meta.push(`${t('tokensLabel')} ${tokens === null ? '—' : formatNumber(tokens)}`);
       meta.push(`${t('durationLabel')} ${durationMs === null ? '—' : formatDuration(durationMs)}`);

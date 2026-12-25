@@ -17,12 +17,17 @@
   "main": "./lib/index.js",
   "exports": {
     ".": "./lib/index.js",
+    "./package.json": "./package.json",
+    "./ptc-registry": "./lib/ptc-registry.js",
+    "./ptc-registry/icon": "./icon.svg",
+    "./ptc-registry/locale/*.json": "./locale/*.json",
     "./client": "./lib/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "lib/index.js",
+    "lib/ptc-registry.js",
     "lib/client.js",
     "lib/quickjs.wasm",
     "locale/*.json",

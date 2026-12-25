@@ -78,11 +78,13 @@ flowchart LR
 
 集群任务绝不裸用桌面端默认重型上下文，每次在 `setup(agentCtx, agent)` 阶段显式裁剪，并直接复用 BSH 原生机制：
 
-1. **工具预设档位（Tool Profile）** — 全部使用 BSH `dsh-base` 已核实的实际工具名
-   - **按需挂载轻量预设 `swarm-native`**：经 BSH Web 实机验证，Web 模式下文件/搜索/命令工具挂载在各 Agent Preset 而非全局节点，因此插件在 `cordis.patch.yml` 中自带极简预设 `swarm-native`（仅含 `dsh-tool-registry-native` + `tool-fs` + `tool-fs-search` + `tool-bash` + `tool-web`，**零 PTC 子进程**），仅在 `profile !== 'none'` 或传了 `allowTools` 时动态挂载，再用 `agentCtx.tools.restrict({ allow })` 做白名单交集裁剪。
-   - `none`（默认推荐用于纯评审/分析/抽取/投票）：不挂载 `swarm-native`，`agentCtx.tools.restrict({ allow: [] })` 零工具，并调用 `agentCtx.systemPrompt.suppressRuntimeContext()` + 注入极简 `complete: true` 系统提示词（实测输入 token 从 ~2326 降至 ~355，省 85%）。
-   - `readonly`：挂载 `swarm-native`，白名单 `['read', 'read_image', 'grep', 'glob']`，适合并发代码调研和审计。
-   - `workspace`：挂载 `swarm-native`，白名单 `['read', 'read_image', 'grep', 'glob', 'edit', 'write', 'apply_patch', 'str_replace_editor', 'bash']`（必须传 `cwd`）。注：经核实 `dsh-base` 挂载的是非持久沙箱 `dsh-tool-bash`（不是常驻 PTY），不会泄露大量常驻 shell 进程。
+1. **工具预设档位（Tool Profile）与执行运行环境（`runtime`）** — 全部使用 BSH `dsh-base` 已核实的实际工具名，并与外部 PTC 运行时插件解耦
+   - **按需挂载轻量预设**：插件在 `cordis.patch.yml` 中自带两个极简预设：`swarm-native`（`@deepseek-ai/dsh-tool-registry-native` 配合显式 `allow` 白名单，**零 PTC 子进程**）与 `swarm-ptc-bun`（`dsh-swarm-plugin/ptc-registry` 受限 PTC 注册表，复用宿主原生 Bun `ptcRuntime`），仅含 `tool-fs` + `tool-fs-search` + `tool-bash`/`tool-pwsh` + `tool-web`。外部 PTC 插件（如 `dsh-ptc-runtimes`）通过逻辑标识与候选预设 ID 解耦对接（`psychoscript → ['swarm-ptc-psychoscript', 'ptc-psychoscript']`、`jillclimb → ['swarm-ptc-jillclimb', 'ptc-jillclimb']`，并支持通过 `runtimePresets` 配置覆盖）。
+   - **默认行为不变 + 不可用即拒绝**：未传 `runtime` 时按现有规则推导（无工具为 `none`，有工具为 `direct`）；显式选择不可用或 `broken` 的 PTC 后端时启动前直接返回 `503 runtime_unavailable`，绝不自动降级或重放。
+   - **PTC 与本级工具隔离关键点**：(a) 白名单过滤优先用 `tools.getRegistration()`（因 PTC Root 下 `tools.getAll()` 仅返回 `[run_code]`），并禁止在 `allowTools` 中填写 `"run_code"`；(b) `none` 与 `direct` 通过每 Agent 的过滤型原生 Root（`agentCtx.tools.setRoot`）按工具名与捕获到的定义身份严格放行，配合 `swarm-ptc-bun` 的 `dsh-swarm-plugin/ptc-registry` 与全路径单调 `tools.guard`，彻底杜绝 `cua_run_code` 或 Agent 本级同名伪造工具绕过 `tools.restrict`；(c) PTC 模式不使用 `complete: true`，而通过 `system-prompt/assemble` 仅保留 `swarm:instructions`、`tools:ptc-only` 与 `tools:sdk`；(d) `run_code` 豁免资源车道避免与内部 `bash`/`edit` 在 `exec-heavy` 死锁，内部 `tools.*` 仍按原车道限流；(e) `structured_output` 自动切换为 `await tools.structured_output(...)` 提示；(f) 在挂载预设后通过 `agentPresets.serviceFor(agent, "ptcRuntime")` 获取并持有精确隔离实例（`psychoscript` / `jillclimb` 绝不回退宿主原生 `ptcRuntime`），在取消、超时、TTL 到期、`dispose` 与 `shutdown` 时先于 `handle.dispose()` 释放。
+   - `none`（默认推荐用于纯评审/分析/抽取/投票）：不挂载工具预设，`agentCtx.tools.restrict({ allow: [] })` 零工具，并调用 `agentCtx.systemPrompt.suppressRuntimeContext()` + 注入极简 `complete: true` 系统提示词（实测输入 token 从 ~2326 降至 ~355，省 85%）。
+   - `readonly`：白名单 `['read', 'read_image', 'grep', 'glob']`，适合并发代码调研和审计。
+   - `workspace`：白名单 `['read', 'read_image', 'grep', 'glob', 'edit', 'write', 'apply_patch', 'str_replace_editor', 'bash']`（必须传 `cwd`）。注：经核实 `dsh-base` 挂载的是非持久沙箱 `dsh-tool-bash`（不是常驻 PTY），不会泄露大量常驻 shell 进程。
    - 支持 `allowTools: string[]` 精细覆盖；未列出的编排/交互类工具（`subagent`、`workflow`、`todo_write`、`ask_user_question`、`exit_plan_mode`、`team_*`、`skill` 等）默认全部屏蔽。
 2. **复用原生的无弹窗审批与 OS 沙箱策略**（复刻 `dsh-subagent/src/child-agent.ts`）
    - 在 `setup` 中直接向子 Session 日志追加：
@@ -111,9 +113,9 @@ flowchart LR
 
 | 方法与路径 | 作用 | 说明 |
 |---|---|---|
-| `GET /v1/health` | 存活与负载探测 | 返回进程 PID、内存 RSS、活跃 run 数、各车道当前排队/占用数 |
+| `GET /v1/health` | 存活与负载探测 | 返回进程 PID、内存 RSS、活跃 run 数、各车道当前排队/占用数与 `runtimes` 可用性 |
 | `GET /v1/models` | 列出可用路由 | 直接读取宿主当前可用的 provider / model 目录（含 Responses 路由） |
-| `POST /v1/runs` | 启动单个 run | 传 `provider?`, `model?`, `prompt`, `system?`, `profile?`, `allowTools?`, `schema?`, `cwd?`, `maxSteps?`, `timeoutMs?`, `ephemeral?`, `visible?` 等；`ephemeral` 默认 `false`（落盘、`origin: 'side'` 可复盘），`visible: true` 才进桌面侧边栏 |
+| `POST /v1/runs` | 启动单个 run | 传 `provider?`, `model?`, `prompt`, `system?`, `profile?`, `runtime?`, `allowTools?`, `schema?`, `cwd?`, `maxSteps?`, `timeoutMs?`, `ephemeral?`, `visible?` 等；`ephemeral` 默认 `false`（落盘、`origin: 'side'` 可复盘），`visible: true` 才进桌面侧边栏 |
 | `GET /v1/runs/:id` | 查询单个 run | 返回 `RunSnapshot`（状态、文本、`structured`、`usage`、错误与 `disposed`） |
 | `POST /v1/runs/:id/send` | 追加多轮消息 | 对尚未 dispose 的 run 追加 `followup` / `steer` |
 | `POST /v1/batches` | 批量启动一组 run | 一次提交多个任务，支持 `concurrency` 控制同时起跑数量，返回 `batchId` 和各 `runId` |

@@ -8,6 +8,7 @@ function delay(ms: number): Promise<void> {
 describe("LaneScheduler", () => {
   test("classifies BSH tools into expected lanes", () => {
     expect(classify_tool_lane("structured_output")).toBeNull();
+    expect(classify_tool_lane("run_code")).toBeNull();
     expect(classify_tool_lane("read")).toBe("io-light");
     expect(classify_tool_lane("read_image")).toBe("io-light");
     expect(classify_tool_lane("web_fetch")).toBe("io-light");

@@ -12,6 +12,48 @@
         plugins:
           - id: tool-registry-native
             name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow:
+                - read
+                - read_image
+                - grep
+                - glob
+                - edit
+                - write
+                - apply_patch
+                - str_replace_editor
+                - bash
+                - pwsh
+                - web_fetch
+                - web_search
+                - structured_output
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+    - id: preset-swarm-ptc-bun
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: swarm-ptc-bun
+        name: Swarm PTC (Bun)
+        description: Minimal Bun PTC preset for dsh-swarm workers (uses host ptcRuntime with lean worker tools, no desktop bloat).
+        order: 100
+        plugins:
+          - id: tool-registry-ptc
+            name: 'dsh-swarm-plugin/ptc-registry'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
           - id: tool-fs-search

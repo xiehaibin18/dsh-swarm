@@ -314,6 +314,13 @@ describe("progressive disclosure in shared REPL", () => {
               search: { limit: 2, active: 0, queued: 0 },
               "exec-heavy": { limit: 1, active: 0, queued: 0 },
             },
+            runtimes: {
+              none: { available: true, presetId: null, candidates: [], reason: null },
+              direct: { available: true, presetId: "swarm-native", candidates: ["swarm-native"], reason: null },
+              bun: { available: true, presetId: "swarm-ptc-bun", candidates: ["swarm-ptc-bun", "ptc"], reason: null },
+              psychoscript: { available: false, presetId: null, candidates: ["swarm-ptc-psychoscript", "ptc-psychoscript"], reason: "Not installed" },
+              jillclimb: { available: false, presetId: null, candidates: ["swarm-ptc-jillclimb", "ptc-jillclimb"], reason: "Not installed" },
+            },
           };
         }
         if (method === "models") {

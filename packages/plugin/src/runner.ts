@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
   error_message,
+  is_ptc_runtime,
+  RESERVED_PTC_ENTRY_TOOL,
   type BatchSnapshot,
   type HealthResponse,
   type LaneName,
@@ -10,10 +12,11 @@ import {
   type ParsedWaitInput,
   type RunSnapshot,
   type RunStatus,
+  type RuntimeKind,
+  type RuntimeStatus,
   type SwarmEvent,
   type SwarmEventKind,
   type TokenUsageSummary,
-  type ToolProfile,
   type WaitResponse,
   type WakeOnKind,
 } from "@herbin/dsh-swarm-protocol";
@@ -25,16 +28,29 @@ import type {
   HostContentBlock,
   HostContext,
   HostDefaultModelService,
+  HostPromptAssembly,
+  HostPtcRuntime,
   HostSessionEvent,
+  HostToolEntry,
   HostToolDispatchExecution,
   HostToolExecutionResult,
+  HostToolRegistry,
+  HostToolRegistrySource,
   HostUserMessage,
 } from "./host-types.ts";
 import { classify_tool_lane, type LaneLimits, LaneScheduler } from "./lanes.ts";
 import { MemorySessionData } from "./memory-session-data.ts";
 import {
+  normalize_runtime_preset_candidates,
+  probe_runtime_statuses,
+  resolve_preset_for_runtime,
+  resolve_requested_runtime,
+  type PresetBackedRuntimeKind,
+  type RuntimePresetOverrides,
+} from "./runtimes.ts";
+import {
   attach_structured_output,
-  STRUCTURED_OUTPUT_INSTRUCTION,
+  build_structured_output_instruction,
   STRUCTURED_OUTPUT_TOOL,
   type StructuredOutputHandle,
 } from "./structured-output.ts";
@@ -50,18 +66,14 @@ export class SwarmHttpError extends Error {
   }
 }
 
-const PROFILE_ALLOWED_TOOLS: Record<ToolProfile, readonly string[]> = {
-  none: [],
-  readonly: ["read", "read_image", "grep", "glob"],
-  workspace: ["read", "read_image", "grep", "glob", "edit", "write", "apply_patch", "str_replace_editor", "bash"],
-};
-
-const SWARM_NATIVE_PRESET_ID = "swarm-native";
 const DSP_MUTE_SESSION_EVENT = "dsp/mute-session";
 const SWARM_META_EVENT = "plugin:dsh-swarm/meta";
 const DEFAULT_PURE_SYSTEM_PROMPT = "You are a concise, accurate assistant. Follow the user's instructions directly.";
 const DEFAULT_TOOL_SYSTEM_PROMPT =
   "You are a focused worker agent. Batch independent tool calls (such as multiple read, grep, or glob calls, or edits to distinct files) in parallel within the same turn to minimize round-trips. Avoid redundant re-reads, and report concise, evidence-based results.";
+const DEFAULT_PTC_SYSTEM_PROMPT =
+  "You are a focused worker agent using the `run_code` TypeScript runtime. Batch independent tool calls with `Promise.all` inside `run_code` to minimize round-trips, follow the declared `tools` SDK and runtime constraints strictly, avoid redundant re-reads, and report concise, evidence-based results.";
+const PTC_ALLOWED_PROMPT_SECTIONS = new Set(["swarm:instructions", "tools:ptc-only", "tools:sdk"]);
 const DEFAULT_EPHEMERAL_TTL_MS = 10 * 60_000;
 const MAX_RETAINED_DISPOSED_RUNS = 100;
 const MAX_TOOL_OUTPUT_CHARS = 64_000;
@@ -188,6 +200,61 @@ class OutputAccumulator {
   }
 }
 
+function create_filtered_native_root(options: {
+  readonly allowedNames: ReadonlySet<string>;
+  readonly allowedDefs: ReadonlyMap<string, HostToolEntry>;
+  readonly structuredTool: HostToolEntry | undefined;
+}): HostToolRegistry {
+  const localTools = new Map<string, HostToolEntry>();
+  const sources: HostToolRegistrySource[] = [];
+
+  const admits = (tool: HostToolEntry): boolean => {
+    if (tool.name === STRUCTURED_OUTPUT_TOOL) {
+      return options.structuredTool !== undefined && tool === options.structuredTool;
+    }
+    if (!options.allowedNames.has(tool.name)) return false;
+    const expected = options.allowedDefs.get(tool.name);
+    return expected === undefined || expected === tool;
+  };
+
+  return {
+    register(tool: HostToolEntry): () => void {
+      localTools.set(tool.name, tool);
+      return () => {
+        if (localTools.get(tool.name) === tool) localTools.delete(tool.name);
+      };
+    },
+    include(source: HostToolRegistrySource): () => void {
+      sources.push(source);
+      return () => {
+        const idx = sources.indexOf(source);
+        if (idx !== -1) sources.splice(idx, 1);
+      };
+    },
+    get(name: string, scope?: unknown): HostToolEntry | undefined {
+      const local = localTools.get(name);
+      if (local && admits(local)) return local;
+      for (let i = sources.length - 1; i >= 0; i -= 1) {
+        const found = sources[i]!.get(name, scope);
+        if (found) return admits(found) ? found : undefined;
+      }
+      return undefined;
+    },
+    getAll(scope?: unknown): readonly HostToolEntry[] {
+      const seen = new Map<string, HostToolEntry>();
+      for (const source of sources) {
+        for (const tool of source.getAll(scope)) {
+          if (admits(tool)) seen.set(tool.name, tool);
+        }
+      }
+      for (const tool of localTools.values()) {
+        if (admits(tool)) seen.set(tool.name, tool);
+      }
+      return [...seen.values()];
+    },
+  };
+}
+
 interface ManagedRun {
   readonly runId: string;
   readonly batchId: string | null;
@@ -195,6 +262,10 @@ interface ManagedRun {
   readonly input: ParsedCreateRunInput;
   readonly provider: string;
   readonly model: string;
+  readonly runtime: RuntimeKind;
+  readonly explicitRuntime: boolean;
+  readonly presetId: string | null;
+  readonly desiredTools: readonly string[];
   readonly createdAt: number;
   readonly controller: AbortController;
   readonly output: OutputAccumulator;
@@ -213,6 +284,9 @@ interface ManagedRun {
   cancelReason: string | undefined;
   handle: HostAgentHandle | undefined;
   structuredHandle: StructuredOutputHandle | undefined;
+  ptcRuntime: HostPtcRuntime | undefined;
+  ptcOwner: HostAgent | undefined;
+  ptcRelease: Promise<void> | undefined;
   timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   ttlTimer: ReturnType<typeof setTimeout> | undefined;
   activeTurn: Promise<void> | undefined;
@@ -280,12 +354,14 @@ export interface SwarmManagerOptions {
   readonly laneLimits?: Partial<LaneLimits>;
   readonly ephemeralTtlMs?: number;
   readonly queueTimeoutMs?: number;
+  readonly runtimePresets?: RuntimePresetOverrides;
 }
 
 export class SwarmManager {
   readonly lanes: LaneScheduler;
   private readonly socketPath: string;
   private readonly ephemeralTtlMs: number;
+  private readonly runtimePresetCandidates: Record<PresetBackedRuntimeKind, readonly string[]>;
   private readonly runs = new Map<string, ManagedRun>();
   private readonly batches = new Map<string, ManagedBatch>();
   private readonly events: SwarmEvent[] = [];
@@ -300,6 +376,7 @@ export class SwarmManager {
   ) {
     this.socketPath = options.socketPath;
     this.ephemeralTtlMs = options.ephemeralTtlMs ?? DEFAULT_EPHEMERAL_TTL_MS;
+    this.runtimePresetCandidates = normalize_runtime_preset_candidates(options.runtimePresets);
     this.lanes = new LaneScheduler(options.laneLimits, options.queueTimeoutMs);
   }
 
@@ -320,11 +397,17 @@ export class SwarmManager {
     return this.lanes.update_limits(partial);
   }
 
-  get_health(): HealthResponse {
+  async get_runtime_statuses(): Promise<Record<RuntimeKind, RuntimeStatus>> {
+    const presets = this.ctx.get<HostAgentPresetsService>("agentPresets");
+    return probe_runtime_statuses(presets, this.runtimePresetCandidates);
+  }
+
+  async get_health(): Promise<HealthResponse> {
     let activeRuns = 0;
     for (const run of this.runs.values()) {
       if (run.status === "queued" || run.status === "running") activeRuns += 1;
     }
+    const runtimes = await this.get_runtime_statuses();
     return {
       ok: true,
       pid: process.pid,
@@ -334,6 +417,7 @@ export class SwarmManager {
       trackedRuns: this.runs.size,
       trackedBatches: this.batches.size,
       lanes: this.lanes.stats(),
+      runtimes,
     };
   }
 
@@ -404,12 +488,49 @@ export class SwarmManager {
     return { provider: chosenProvider, model };
   }
 
+  private async resolve_run_execution_plan(input: ParsedCreateRunInput): Promise<{
+    readonly runtime: RuntimeKind;
+    readonly explicitRuntime: boolean;
+    readonly presetId: string | null;
+    readonly desiredTools: readonly string[];
+  }> {
+    const requested = resolve_requested_runtime(input);
+    if (!requested.ok) {
+      throw new SwarmHttpError(requested.error.status, requested.error.code, requested.error.message);
+    }
+
+    const presets = this.ctx.get<HostAgentPresetsService>("agentPresets");
+    const presetResolution = await resolve_preset_for_runtime(
+      presets,
+      requested.value.runtime,
+      requested.value.explicitRuntime,
+      this.runtimePresetCandidates,
+    );
+    if (!presetResolution.ok) {
+      throw new SwarmHttpError(
+        presetResolution.error.status,
+        presetResolution.error.code,
+        presetResolution.error.message,
+      );
+    }
+
+    return {
+      runtime: requested.value.runtime,
+      explicitRuntime: requested.value.explicitRuntime,
+      presetId: presetResolution.presetId,
+      desiredTools: requested.value.desiredTools,
+    };
+  }
+
   async create_run(input: ParsedCreateRunInput, batchId: string | null = null): Promise<RunSnapshot> {
     if (this.closed) {
       throw new SwarmHttpError(503, "swarm_closed", "dsh-swarm plugin is shutting down.");
     }
-    const route = await this.resolve_route(input.provider, input.model);
-    const run = this.create_run_record(input, route.provider, route.model, batchId);
+    const [route, plan] = await Promise.all([
+      this.resolve_route(input.provider, input.model),
+      this.resolve_run_execution_plan(input),
+    ]);
+    const run = this.create_run_record(input, route.provider, route.model, plan, batchId);
     this.runs.set(run.runId, run);
     if (batchId === null) {
       void this.launch_run(run);
@@ -422,9 +543,10 @@ export class SwarmManager {
       throw new SwarmHttpError(503, "swarm_closed", "dsh-swarm plugin is shutting down.");
     }
     const batchId = `batch_${randomUUID()}`;
-    const resolvedRoutes = await Promise.all(
-      input.tasks.map((task) => this.resolve_route(task.provider, task.model)),
-    );
+    const [resolvedRoutes, resolvedPlans] = await Promise.all([
+      Promise.all(input.tasks.map((task) => this.resolve_route(task.provider, task.model))),
+      Promise.all(input.tasks.map((task) => this.resolve_run_execution_plan(task))),
+    ]);
 
     const batch: ManagedBatch = {
       batchId,
@@ -438,7 +560,8 @@ export class SwarmManager {
     for (let i = 0; i < input.tasks.length; i += 1) {
       const task = input.tasks[i]!;
       const route = resolvedRoutes[i]!;
-      const run = this.create_run_record(task, route.provider, route.model, batchId);
+      const plan = resolvedPlans[i]!;
+      const run = this.create_run_record(task, route.provider, route.model, plan, batchId);
       this.runs.set(run.runId, run);
       batch.runIds.push(run.runId);
       batch.pendingQueue.push(run);
@@ -510,13 +633,18 @@ export class SwarmManager {
     const reason = target.reason ?? "Cancelled by caller.";
     const targets = this.resolve_target_runs(target.runId, target.batchId);
     const cancelledRunIds: string[] = [];
+    const releases: Promise<void>[] = [];
 
     for (const run of targets) {
       if (is_terminal(run.status)) continue;
       cancelledRunIds.push(run.runId);
-      this.cancel_single_run(run, reason);
+      const release = this.cancel_single_run(run, reason);
+      if (release) releases.push(release);
     }
 
+    if (releases.length > 0) {
+      await Promise.allSettled(releases);
+    }
     return { cancelledRunIds };
   }
 
@@ -540,10 +668,15 @@ export class SwarmManager {
     readonly cancelledRunIds: string[];
   }> {
     const cancelledRunIds: string[] = [];
+    const releases: Promise<void>[] = [];
     for (const run of this.runs.values()) {
       if (is_terminal(run.status)) continue;
       cancelledRunIds.push(run.runId);
-      this.cancel_single_run(run, reason);
+      const release = this.cancel_single_run(run, reason);
+      if (release) releases.push(release);
+    }
+    if (releases.length > 0) {
+      await Promise.allSettled(releases);
     }
     return { cancelledRunIds };
   }
@@ -802,6 +935,12 @@ export class SwarmManager {
     input: ParsedCreateRunInput,
     provider: string,
     model: string,
+    plan: {
+      readonly runtime: RuntimeKind;
+      readonly explicitRuntime: boolean;
+      readonly presetId: string | null;
+      readonly desiredTools: readonly string[];
+    },
     batchId: string | null,
   ): ManagedRun {
     const runId = `run_${randomUUID()}`;
@@ -812,6 +951,10 @@ export class SwarmManager {
       input,
       provider,
       model,
+      runtime: plan.runtime,
+      explicitRuntime: plan.explicitRuntime,
+      presetId: plan.presetId,
+      desiredTools: plan.desiredTools,
       createdAt: Date.now(),
       controller: new AbortController(),
       output: new OutputAccumulator(),
@@ -830,6 +973,9 @@ export class SwarmManager {
       cancelReason: undefined,
       handle: undefined,
       structuredHandle: undefined,
+      ptcRuntime: undefined,
+      ptcOwner: undefined,
+      ptcRelease: undefined,
       timeoutTimer: undefined,
       ttlTimer: undefined,
       activeTurn: undefined,
@@ -891,6 +1037,7 @@ export class SwarmManager {
       }
       const handle = await this.create_agent_for_run(run);
       if (run.controller.signal.aborted || run.disposed) {
+        await this.release_ptc_runtime(run);
         await handle.dispose().catch(() => {});
         this.mark_cancelled(run, run.cancelReason ?? "Cancelled during agent setup.");
         return;
@@ -901,6 +1048,10 @@ export class SwarmManager {
       handle.agent.followup(message);
       await this.await_turn_settlement(run, handle.agent);
     } catch (error) {
+      // Ensure any PTC runtime captured during setup is released if agent creation/startup failed.
+      if (!run.handle && run.ptcRuntime) {
+        await this.release_ptc_runtime(run);
+      }
       if (run.controller.signal.aborted || run.cancelReason !== undefined) {
         this.mark_cancelled(run, run.cancelReason ?? error_message(error));
       } else {
@@ -1015,48 +1166,143 @@ export class SwarmManager {
       ...(run.batchId !== null ? { batchId: run.batchId } : {}),
       ...(run.input.label !== undefined ? { label: run.input.label } : {}),
       profile: run.input.profile,
+      runtime: run.runtime,
+      ...(run.presetId !== null ? { presetId: run.presetId } : {}),
       ephemeral: run.input.ephemeral,
       createdAt: run.createdAt,
     });
 
-    // 2. Mount the lean native preset when tools are requested on preset-routed hosts (e.g. BSH Web).
-    const desired = run.input.allowTools ?? PROFILE_ALLOWED_TOOLS[run.input.profile];
-    const wantsTools = desired.length > 0;
-    if (wantsTools) {
-      const presets = this.ctx.get<HostAgentPresetsService>("agentPresets");
-      if (presets && typeof presets.mount === "function") {
+    // 2. Mount the selected preset (native or PTC) when required by the resolved runtime.
+    const isPtc = is_ptc_runtime(run.runtime);
+    const usesToolsOrPtc = run.runtime !== "none";
+    const presets = this.ctx.get<HostAgentPresetsService>("agentPresets");
+    if (run.presetId !== null) {
+      if (!presets || typeof presets.mount !== "function") {
+        if (isPtc || run.explicitRuntime) {
+          throw new SwarmHttpError(
+            503,
+            "runtime_unavailable",
+            `Runtime "${run.runtime}" requires agentPresets.mount(), which is unavailable on this host.`,
+          );
+        }
+      } else {
         try {
-          await presets.mount(agentCtx, SWARM_NATIVE_PRESET_ID);
+          await presets.mount(agentCtx, run.presetId);
         } catch (error) {
-          this.ctx.logger?.warn(`dsh-swarm: failed to mount preset "${SWARM_NATIVE_PRESET_ID}": ${error_message(error)}`);
+          if (isPtc || run.explicitRuntime) {
+            throw new SwarmHttpError(
+              503,
+              "runtime_unavailable",
+              `Failed to mount preset "${run.presetId}" for runtime "${run.runtime}": ${error_message(error)}`,
+            );
+          }
+          this.ctx.logger?.warn(`dsh-swarm: failed to mount preset "${run.presetId}": ${error_message(error)}`);
         }
       }
     }
 
+    // 2b. Retain the exact PTC runtime instance bound to this agent's preset before starting.
+    // Mounting a preset does NOT replace agentCtx's service scope, so external isolated presets
+    // (psychoscript / jillclimb) must be queried via agentPresets.serviceFor(agent, "ptcRuntime")
+    // and must NEVER fall back to the host root Bun ptcRuntime.
+    if (isPtc) {
+      const scoped =
+        typeof presets?.serviceFor === "function"
+          ? presets.serviceFor<HostPtcRuntime>(agent, "ptcRuntime")
+          : undefined;
+      const runtime =
+        scoped ?? (run.runtime === "bun" ? agentCtx.get<HostPtcRuntime>("ptcRuntime") : undefined);
+      if (!runtime || typeof runtime.release !== "function") {
+        throw new SwarmHttpError(
+          503,
+          "runtime_unavailable",
+          `Preset "${run.presetId}" for runtime "${run.runtime}" did not expose a releasable isolated ptcRuntime service.`,
+        );
+      }
+      run.ptcRuntime = runtime;
+      run.ptcOwner = agent;
+    }
+
     // 3. Restrict inherited host/preset tools strictly to the requested profile or explicit whitelist.
-    const allow = this.resolve_inherited_allow_list(agentCtx, agent, desired);
+    // Under PTC, tools.restrict constrains the inner tools.* bindings (never naming "run_code").
+    const allow = this.resolve_inherited_allow_list(agentCtx, agent, run.desiredTools, isPtc);
+    const allowedDefs = new Map<string, HostToolEntry>();
+    if (!isPtc && allow.length > 0 && typeof agentCtx.tools.getRegistration === "function") {
+      for (const name of allow) {
+        const def = agentCtx.tools.getRegistration(name, agent);
+        if (def) allowedDefs.set(name, def);
+      }
+    }
     agentCtx.tools.restrict({ allow });
 
-    // 4. Configure lean complete system prompt so swarm workers don't pay desktop prompt overhead.
-    if (!wantsTools) {
+    // 4. Configure lean system prompt so swarm workers don't pay desktop prompt overhead.
+    if (!usesToolsOrPtc) {
       agentCtx.systemPrompt.suppressRuntimeContext?.();
     }
     const baseSystem =
-      run.input.system ?? (wantsTools ? DEFAULT_TOOL_SYSTEM_PROMPT : DEFAULT_PURE_SYSTEM_PROMPT);
+      run.input.system ??
+      (isPtc
+        ? DEFAULT_PTC_SYSTEM_PROMPT
+        : usesToolsOrPtc
+          ? DEFAULT_TOOL_SYSTEM_PROMPT
+          : DEFAULT_PURE_SYSTEM_PROMPT);
     const systemText =
-      run.input.schema !== undefined ? `${baseSystem}\n\n${STRUCTURED_OUTPUT_INSTRUCTION}` : baseSystem;
+      run.input.schema !== undefined
+        ? `${baseSystem}\n\n${build_structured_output_instruction(isPtc)}`
+        : baseSystem;
     agentCtx.systemPrompt.section({
       name: "swarm:instructions",
       order: 0,
       text: systemText,
-      complete: true,
+      ...(!isPtc ? { complete: true } : {}),
       interpolate: false,
     });
+    if (isPtc) {
+      // PTC presets inject tools:ptc-only and tools:sdk sections that `complete: true` would drop.
+      // Filter at assembly time instead so only swarm instructions and PTC SDK sections reach the model.
+      agentCtx.on(
+        "system-prompt/assemble",
+        async (
+          assembly: HostPromptAssembly,
+          _context: unknown,
+          next: () => Promise<HostPromptAssembly>,
+        ) => {
+          const result = await next();
+          if (!result || !Array.isArray(result.sections)) return result;
+          return {
+            ...result,
+            sections: result.sections.filter((section) => PTC_ALLOWED_PROMPT_SECTIONS.has(section.name)),
+          };
+        },
+      );
+    }
 
     // 5. Optional scoped structured_output tool (registered on agentCtx so it stays visible past restrict()).
     if (run.input.schema !== undefined) {
-      run.structuredHandle = attach_structured_output(agentCtx, run.input.schema);
+      run.structuredHandle = attach_structured_output(agentCtx, run.input.schema, { ptcMode: isPtc });
     }
+
+    // 5b. Lock down agent-local tool leaks (e.g. desktop cua_run_code or agent-local shadows)
+    // that bypass `tools.restrict({ allow })`, because BSH exempts an agent's own scope from restrict().
+    // - For `none` and `direct`, install a per-agent filtered native root admitting only the exact
+    //   captured inherited tool definitions and our explicit `structured_output` definition.
+    // - For all runtimes (including fallback raw `ptc`), add a monotonic execution guard.
+    if (!isPtc && typeof agentCtx.tools.setRoot === "function") {
+      agentCtx.tools.setRoot(
+        create_filtered_native_root({
+          allowedNames: new Set(allow),
+          allowedDefs,
+          structuredTool: run.structuredHandle?.toolDefinition,
+        }),
+      );
+    }
+    const allowedExecutionNames = new Set<string>(allow);
+    if (isPtc) allowedExecutionNames.add(RESERVED_PTC_ENTRY_TOOL);
+    if (run.input.schema !== undefined) allowedExecutionNames.add(STRUCTURED_OUTPUT_TOOL);
+    agentCtx.tools.guard((exec) => {
+      if (allowedExecutionNames.has(exec.name)) return undefined;
+      return `Tool "${exec.name}" is not permitted for this dsh-swarm worker (runtime="${run.runtime}", profile="${run.input.profile}").`;
+    });
 
     // 5. Resource lane scheduler around every tool execution for THIS swarm agent only.
     agentCtx.on(
@@ -1216,19 +1462,50 @@ export class SwarmManager {
     agentCtx: HostAgentContext,
     agent: HostAgent,
     desired: readonly string[],
+    isPtc: boolean,
   ): string[] {
     if (desired.length === 0) return [];
+    const filtered = desired.filter((name) => name !== RESERVED_PTC_ENTRY_TOOL);
+    if (filtered.length === 0) return [];
+
+    // Prefer getRegistration() because under a PTC root, tools.getAll(agent) only returns [run_code].
+    if (typeof agentCtx.tools.getRegistration === "function") {
+      return filtered.filter((name) => agentCtx.tools.getRegistration!(name, agent) !== undefined);
+    }
+    if (isPtc) {
+      return [...filtered];
+    }
     const available = agentCtx.tools.getAll?.(agent);
-    if (!available) return [...desired];
+    if (!available) return [...filtered];
     const availableSet = new Set(available.map((item) => item.name));
-    return desired.filter((name) => availableSet.has(name));
+    return filtered.filter((name) => availableSet.has(name));
   }
 
-  private cancel_single_run(run: ManagedRun, reason: string): void {
+  private release_ptc_runtime(run: ManagedRun): Promise<void> {
+    if (run.ptcRelease) return run.ptcRelease;
+    const runtime = run.ptcRuntime;
+    const owner = run.ptcOwner;
+    if (!runtime || !owner || typeof runtime.release !== "function") {
+      return Promise.resolve();
+    }
+    const task = Promise.resolve()
+      .then(() => runtime.release!(owner))
+      .catch(() => {})
+      .finally(() => {
+        run.ptcRuntime = undefined;
+        run.ptcOwner = undefined;
+        if (run.ptcRelease === task) run.ptcRelease = undefined;
+      });
+    run.ptcRelease = task;
+    return task;
+  }
+
+  private cancel_single_run(run: ManagedRun, reason: string): Promise<void> | undefined {
     run.cancelReason = reason;
     run.controller.abort(reason);
     this.clear_timeout_timer(run);
 
+    let release: Promise<void> | undefined;
     if (run.handle) {
       try {
         run.handle.agent.cancel({ kind: "hook", reason });
@@ -1236,10 +1513,14 @@ export class SwarmManager {
         // Ignore cancellation errors if agent is already tearing down.
       }
     }
+    if (is_ptc_runtime(run.runtime) && (run.ptcRuntime || run.ptcRelease)) {
+      release = this.release_ptc_runtime(run);
+    }
 
     if (run.status === "queued" || run.status === "running") {
       this.mark_cancelled(run, reason);
     }
+    return release;
   }
 
   private async dispose_single_run(run: ManagedRun): Promise<void> {
@@ -1254,6 +1535,10 @@ export class SwarmManager {
       run.handle = undefined;
       run.disposed = true;
       this.prune_disposed_history();
+      // Always release the retained isolated PTC runtime BEFORE handle.dispose() unbinds the preset.
+      if (is_ptc_runtime(run.runtime)) {
+        await this.release_ptc_runtime(run);
+      }
       if (handle) {
         await handle.dispose().catch(() => {});
       }
@@ -1530,6 +1815,8 @@ export class SwarmManager {
       provider: run.provider,
       model: run.model,
       profile: run.input.profile,
+      runtime: run.runtime,
+      presetId: run.presetId,
       ephemeral: run.input.ephemeral,
       status: run.status,
       steps: run.steps,

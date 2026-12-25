@@ -5,6 +5,18 @@ export const DEFAULT_SOCKET_RELATIVE_PATH = ".dsh/swarm.sock";
 export const TOOL_PROFILES = ["none", "readonly", "workspace"] as const;
 export type ToolProfile = (typeof TOOL_PROFILES)[number];
 
+export const RUNTIME_KINDS = ["none", "direct", "bun", "psychoscript", "jillclimb"] as const;
+export type RuntimeKind = (typeof RUNTIME_KINDS)[number];
+
+export const PTC_RUNTIMES = ["bun", "psychoscript", "jillclimb"] as const;
+export type PtcRuntimeKind = (typeof PTC_RUNTIMES)[number];
+
+export const RESERVED_PTC_ENTRY_TOOL = "run_code";
+
+export function is_ptc_runtime(runtime: RuntimeKind): runtime is PtcRuntimeKind {
+  return runtime === "bun" || runtime === "psychoscript" || runtime === "jillclimb";
+}
+
 export const LANE_NAMES = ["llm", "io-light", "search", "exec-heavy"] as const;
 export type LaneName = (typeof LANE_NAMES)[number];
 
@@ -36,6 +48,7 @@ export const create_run_input = z.object({
   system: z.string().optional(),
   label: z.string().min(1).max(120).optional(),
   profile: z.enum(TOOL_PROFILES).default("none"),
+  runtime: z.enum(RUNTIME_KINDS).optional(),
   allowTools: z.array(z.string().min(1)).optional(),
   schema: json_schema_object.optional(),
   cwd: z.string().min(1).optional(),
@@ -43,6 +56,29 @@ export const create_run_input = z.object({
   timeoutMs: z.number().int().min(1_000).optional(),
   ephemeral: z.boolean().default(false),
   visible: z.boolean().default(false),
+}).superRefine((value, ctx) => {
+  if (value.allowTools?.includes(RESERVED_PTC_ENTRY_TOOL)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["allowTools"],
+      message: `allowTools cannot include reserved PTC entry "${RESERVED_PTC_ENTRY_TOOL}"; specify underlying tools (e.g. "read", "grep", "edit") instead.`,
+    });
+  }
+  const hasExplicitTools = (value.allowTools?.length ?? 0) > 0;
+  if (value.runtime === "none" && (value.profile !== "none" || hasExplicitTools)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["runtime"],
+      message: 'runtime "none" cannot be combined with tools; omit profile/allowTools or choose another runtime.',
+    });
+  }
+  if (value.runtime === "direct" && value.profile === "none" && !hasExplicitTools) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["runtime"],
+      message: 'runtime "direct" requires at least one tool; set profile ("readonly" or "workspace") or non-empty allowTools.',
+    });
+  }
 });
 export type CreateRunInput = z.input<typeof create_run_input>;
 export type ParsedCreateRunInput = z.output<typeof create_run_input>;
@@ -128,6 +164,8 @@ export const run_snapshot_schema = z.object({
   provider: z.string(),
   model: z.string(),
   profile: z.enum(TOOL_PROFILES),
+  runtime: z.enum(RUNTIME_KINDS),
+  presetId: z.string().nullable(),
   ephemeral: z.boolean(),
   status: z.enum(RUN_STATUSES),
   steps: z.number().int().nonnegative(),
@@ -176,6 +214,14 @@ export const lane_stats_schema = z.object({
 });
 export type LaneStats = z.infer<typeof lane_stats_schema>;
 
+export const runtime_status_schema = z.object({
+  available: z.boolean(),
+  presetId: z.string().nullable(),
+  candidates: z.array(z.string()),
+  reason: z.string().nullable(),
+});
+export type RuntimeStatus = z.infer<typeof runtime_status_schema>;
+
 export const health_response_schema = z.object({
   ok: z.literal(true),
   pid: z.number().int(),
@@ -185,6 +231,7 @@ export const health_response_schema = z.object({
   trackedRuns: z.number().int().nonnegative(),
   trackedBatches: z.number().int().nonnegative(),
   lanes: z.record(z.enum(LANE_NAMES), lane_stats_schema),
+  runtimes: z.record(z.enum(RUNTIME_KINDS), runtime_status_schema),
 });
 export type HealthResponse = z.infer<typeof health_response_schema>;
 
@@ -255,9 +302,9 @@ export const repl_args = {
 
 export const repl_help: Record<ReplMethod, string> = {
   help: "help(topic?) — List methods + core guide, show one method (`help('batch')`), or re-display the complete guide (`help('guide')`).",
-  health: "health() — Return BSH host PID, memory RSS, active run counts, and resource lane occupancy.",
+  health: "health() — Return BSH host PID, memory RSS, active run counts, resource lane occupancy, and available execution runtimes.",
   models: "models() — List available provider routes and models configured in BSH.",
-  spawn: "spawn({ prompt, provider?, model?, profile?, allowTools?, schema?, cwd?, maxSteps?, timeoutMs?, ephemeral?, visible? }) — Start one background swarm run and return its RunSnapshot.",
+  spawn: "spawn({ prompt, provider?, model?, reasoningEffort?, profile?, runtime?, allowTools?, schema?, cwd?, maxSteps?, timeoutMs?, ephemeral?, visible? }) — Start one background swarm run and return its RunSnapshot.",
   run: "run({ prompt, ... }) — Start one run and wait synchronously inside js (up to 35 s) for its final RunSnapshot; use spawn + wait_for_event for longer tasks.",
   batch: "batch(tasks, { concurrency?, label? }?) — Launch a bounded-concurrency batch of swarm runs and return BatchSnapshot with batchId and runIds.",
   wait: "wait({ batchId? | ids?, mode?: 'any'|'all', after?, wakeOn?, timeoutMs? }) — Short wait inside js (prefer standalone wait_for_event for long waits).",

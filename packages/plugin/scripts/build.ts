@@ -42,6 +42,28 @@ writeFileSync(bundlePath, sanitize_module_comments(readFileSync(bundlePath, "utf
 chmodSync(bundlePath, 0o644);
 console.log("Built dsh-swarm-plugin -> lib/index.js");
 
+const ptcRegistryPath = resolve(outDir, "ptc-registry.js");
+const ptcRegistryResult = await Bun.build({
+  entrypoints: [resolve(root, "src/ptc-registry.ts")],
+  outdir: outDir,
+  target: "bun",
+  format: "esm",
+  sourcemap: "none",
+  minify: false,
+  external: ["@deepseek-ai/*"],
+});
+
+if (!ptcRegistryResult.success) {
+  for (const log of ptcRegistryResult.logs) {
+    console.error(log);
+  }
+  process.exit(1);
+}
+
+writeFileSync(ptcRegistryPath, sanitize_module_comments(readFileSync(ptcRegistryPath, "utf8")));
+chmodSync(ptcRegistryPath, 0o644);
+console.log("Built dsh-swarm-plugin/ptc-registry -> lib/ptc-registry.js");
+
 const clientSrc = resolve(root, "src/client/client.js");
 if (existsSync(clientSrc)) {
   const clientOut = resolve(outDir, "client.js");

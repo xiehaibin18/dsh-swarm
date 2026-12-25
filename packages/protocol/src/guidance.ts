@@ -47,8 +47,9 @@ export function render_core_guide(names: SwarmToolNames = MCP_SWARM_TOOL_NAMES):
     "4. Inspect, steer, or cancel: `await swarm.results(batchId)`, `await swarm.result(runId)`, `await swarm.send(runId, msg, { mode: 'followup' | 'steer' })`, `await swarm.cancel(id)`.",
     "5. Always clean up live handles when done: `await swarm.dispose(id)` (persisted runs remain viewable in BSH Swarm Observatory).",
     "",
-    "### Profiles, Persistence & Cutoffs",
-    '- `profile`: `"none"` (default — zero tools, ~350-token prompt, fastest for pure reasoning/classification/JSON) | `"readonly"` (`swarm-native`, zero PTC, `read`/`read_image`/`grep`/`glob`) | `"workspace"` (+`edit`/`write`/`apply_patch`/`bash` sandboxed `workspace-write`; pass `cwd`). Use `allowTools` to narrow further.',
+    "### Profiles, Runtimes, Persistence & Cutoffs",
+    '- `profile`: `"none"` (default — zero tools, ~350-token prompt, fastest for pure reasoning/classification/JSON) | `"readonly"` (`read`/`read_image`/`grep`/`glob`) | `"workspace"` (+`edit`/`write`/`apply_patch`/`bash` sandboxed `workspace-write`; pass `cwd`). Use `allowTools` to narrow further (name inner tools, never `"run_code"`).',
+    '- `runtime` (optional, decoupled from `profile` and `model`): omitted keeps the default (`"none"` without tools, `"direct"` with tools). Set `"none"` (no tools), `"direct"` (`swarm-native`, zero PTC subprocesses), `"bun"` (BSH native Bun PTC), `"psychoscript"` (external Psychoscript PTC), or `"jillclimb"` (external jillclimb PTC). Inspect `await swarm.health()` (`health.runtimes`) to see which runtimes are available; requesting an unavailable runtime fails immediately without downgrading.',
     '- Persistence: runs are persisted by default (`ephemeral: false`, `origin: "side"`, hidden from desktop sidebar list/search yet inspectable anytime in Swarm Observatory). Pass `ephemeral: true` for zero-disk throwaway runs or `visible: true` to show in sidebar.',
     "- Uncapped defaults: `maxSteps` and `timeoutMs` are omitted/uncapped by default and lane queues do not time out automatically. Every snapshot reports live `steps`, `elapsedMs`, `idleMs`, `toolCalls`, `toolErrors`, `lastTool`, `waitingLane`, `waitingMs`, and `usage` so you decide when to `steer` or `cancel`. Set `maxSteps`/`timeoutMs` only when you explicitly want a hard cutoff.",
     "- Built-in lanes & sandbox: tool calls are throttled across `llm: 16`, `io-light: 8`, `search: 2`, `exec-heavy: 1`; workers pin `approval/policy = 'never'`. Inside this REPL, wrap `const`/`let` in `{ ... }` or assign to `globalThis.<name>` to avoid redeclaration errors.",
@@ -62,6 +63,7 @@ export function render_tool_workers_tip(): string {
   return [
     "### Worker Best Practices (readonly / workspace)",
     '- Match `reasoningEffort` to difficulty: omit it or use `"medium"` for routine audits/edits/docs; reserve `"high"` for hard debugging or deep design reviews.',
+    '- Choose `runtime` intentionally (omitting keeps `"direct"` for tool workers): pass `runtime: "jillclimb"` (when `health.runtimes.jillclimb.available`) for multi-file deep reviews, high-concurrency sharded reviews, or large JSON/log aggregation to filter in-script (~30% lower uncached input, ~15 MiB/worker); keep default `"direct"` for targeted small reads, routine Explorer/Verifier checks, and workspace edits; reserve `"bun"` only for tasks needing host-permitted JS/TS modules.',
     "- Scope each `workspace` worker tightly (1-5 files with disjoint paths when running in parallel). Split large multi-stage work into a `readonly` pass followed by focused `workspace` workers.",
     "- Monitor live health on wakeups: if `toolErrors === 0` with low `idleMs` or `waitingLane !== null`, let it finish; if spinning on errors or stalled with high `idleMs`, intervene with `swarm.send(runId, ..., { mode: 'steer' })` or `swarm.cancel(runId)`.",
     "- Continue instead of restarting: persisted runs keep workspace edits and history—use `swarm.send(runId, ...)` before `dispose` to finish remaining work.",
@@ -86,19 +88,24 @@ export function render_full_guide(names: SwarmToolNames = MCP_SWARM_TOOL_NAMES):
   ].join("\n");
 }
 
+function task_uses_tool_worker(task: { profile?: string; runtime?: string; allowTools?: readonly string[] } | undefined): boolean {
+  if (!task) return false;
+  if (task.profile === "readonly" || task.profile === "workspace") return true;
+  if ((task.allowTools?.length ?? 0) > 0) return true;
+  return task.runtime !== undefined && task.runtime !== "none";
+}
+
 function args_include_tool_worker(method: ReplMethod, args: unknown[]): boolean {
   if (method === "spawn" || method === "run") {
-    const task = args[0] as { profile?: string } | undefined;
-    return task?.profile === "readonly" || task?.profile === "workspace";
+    return task_uses_tool_worker(args[0] as { profile?: string; runtime?: string; allowTools?: readonly string[] } | undefined);
   }
   if (method === "batch") {
     const tasks = args[0];
     return (
       Array.isArray(tasks) &&
-      tasks.some((t) => {
-        const profile = (t as { profile?: string } | undefined)?.profile;
-        return profile === "readonly" || profile === "workspace";
-      })
+      tasks.some((t) =>
+        task_uses_tool_worker(t as { profile?: string; runtime?: string; allowTools?: readonly string[] } | undefined),
+      )
     );
   }
   return false;

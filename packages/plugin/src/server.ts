@@ -59,7 +59,7 @@ export function start_swarm_uds_server(
 
       try {
         if (method === "GET" && path === "/v1/health") {
-          return json_response(200, manager.get_health());
+          return json_response(200, await manager.get_health());
         }
         if (method === "GET" && path === "/v1/models") {
           return json_response(200, await manager.list_models());
